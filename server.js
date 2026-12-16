@@ -6,6 +6,7 @@ const os = require("os");
 const { spawn } = require("child_process");
 const licenseCore = require("./license-core");
 const scriptPlus7 = require("./script-plus7");
+const aiClient = require("./ai-client");
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
@@ -1630,6 +1631,124 @@ async function handleUploadSentenceImage(req, res) {
   sendJson(res, 200, { ok: true, batchId, idx, imagePath: outPath, imageUrl: relUrl });
 }
 
+async function handleAiGenerateScript(req, res) {
+  const body = await readJsonBody(req, 2_000_000);
+  const nicheName = String(body.nicheName || "").trim();
+  const topicOrUrl = String(body.topicOrUrl || "").trim();
+  let competitorScript = String(body.competitorScript || "").trim();
+  const visualStyle = String(body.visualStyle || "blockframe_3d").trim();
+  const allowFallback = Boolean(body.allowFallback);
+
+  let competitorTitle = "";
+  let competitorChannel = "";
+  let videoId = extractYouTubeId(topicOrUrl) || "";
+  let thumbProxy = "";
+  let platform = "topic";
+
+  // 1. Auto-read metadata & transcript if user pasted a YouTube or TikTok URL
+  if (videoId) {
+    platform = "youtube";
+    thumbProxy = `/api/yt-thumb?id=${videoId}`;
+    try {
+      const oe = JSON.parse(await fetchUrl(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`));
+      competitorTitle = oe.title || "";
+      competitorChannel = oe.author_name || "";
+    } catch {}
+    if (!competitorScript) {
+      const cap = await scriptPlus7.fetchYouTubeTranscript(videoId, fetchUrl);
+      if (cap.text) competitorScript = cap.text;
+    }
+  } else if (/tiktok\.com/i.test(topicOrUrl)) {
+    platform = "tiktok";
+    try {
+      const oe = await fetchTikTokOembed(topicOrUrl);
+      competitorTitle = oe.title || "";
+      competitorChannel = oe.author_name ? `@${oe.author_name}` : "@TikTokCreator";
+      if (oe.thumbnail_url) thumbProxy = `/api/img-proxy?url=${encodeURIComponent(oe.thumbnail_url)}`;
+    } catch {}
+  } else {
+    competitorTitle = topicOrUrl;
+  }
+
+  const competitorWords = scriptPlus7.countWords(competitorScript) || 160;
+  const aiStatus = aiClient.getPublicAiStatus();
+  const hasInlineKey = Boolean(String(body.apiKey || "").trim());
+
+  // 2. Use REAL AI API Key (Gemini or OpenAI) when configured!
+  if (aiStatus.configured || hasInlineKey) {
+    const aiResult = await aiClient.generateOriginalScriptWithAI({
+      provider: body.provider || undefined,
+      apiKey: body.apiKey || undefined,
+      model: body.model || undefined,
+      nicheName,
+      topic: topicOrUrl,
+      competitorTitle,
+      competitorChannel,
+      competitorScript,
+      competitorWords,
+      visualStyle
+    });
+    return sendJson(res, 200, {
+      ...aiResult,
+      meta: {
+        platform,
+        videoId,
+        title: aiResult.title || competitorTitle || nicheName,
+        sourceCredit: competitorChannel || "@OriginalAI",
+        thumbProxy,
+        visualStyle
+      },
+      competitorWords,
+      transcriptFound: Boolean(competitorScript)
+    });
+  }
+
+  // 3. No API Key yet -> tell UI clearly unless user explicitly asked for offline demo fallback
+  if (!allowFallback) {
+    return sendJson(res, 400, {
+      error: "Chưa cấu hình API Key! Hãy bấm '⚙️ Cài đặt API Key' ở góc trên để dán Gemini API Key (miễn phí tại aistudio.google.com) hoặc OpenAI API Key.",
+      apiKeyRequired: true
+    });
+  }
+
+  // Optional demo template fallback (clearly labeled as offline demo!)
+  const p7 = scriptPlus7.buildOriginalPlus7Script({
+    competitorScript,
+    transcriptSource: competitorScript ? "manual" : "demo-fallback",
+    title: competitorTitle || nicheName,
+    channel: competitorChannel || "@Demo",
+    durationSec: 65,
+    nicheName,
+    requestedEpisodes: 1,
+    ensureMin65s: true
+  });
+  const ep = p7.episodes[0];
+  return sendJson(res, 200, {
+    ok: true,
+    aiPowered: false,
+    provider: "offline-demo",
+    model: "template-demo",
+    title: ep.title,
+    summaryVi: "Chế độ Demo mẫu (chưa gắn API Key). Hãy gắn Gemini hoặc OpenAI API Key để AI tự viết kịch bản sáng tạo riêng cho mọi chủ đề!",
+    hookReasonVi: "Mở đầu 3 giây theo khung giữ chân chuẩn Mỹ 18–40.",
+    hashtags: ["#tiktokus", "#storytime", "#facts", "#viral"],
+    yourWords: ep.wordCount,
+    targetWords: p7.yours.targetPlus7Words,
+    totalSec: ep.estSec,
+    scenes: ep.scenes,
+    meta: {
+      platform,
+      videoId,
+      title: ep.title,
+      sourceCredit: competitorChannel || "@Demo",
+      thumbProxy,
+      visualStyle
+    },
+    competitorWords: p7.competitor.words,
+    transcriptFound: Boolean(competitorScript)
+  });
+}
+
 const PRO_PROTECTED_ENDPOINTS = new Set([
   "/api/render-real-mp4",
   "/api/sync-all-broll",
@@ -1637,6 +1756,7 @@ const PRO_PROTECTED_ENDPOINTS = new Set([
   "/api/upload-gdrive",
   "/api/save-carousel"
 ]);
+const LICENSE_ENFORCED = process.env.ENFORCE_LICENSE === "1" || fs.existsSync(path.join(ROOT, "release-mode.flag"));
 
 http.createServer(async (req, res) => {
   try {
@@ -1656,8 +1776,28 @@ http.createServer(async (req, res) => {
       return sendJson(res, 200, licenseCore.deactivateLicense());
     }
 
-    // Server-side PRO license enforcement
-    if (PRO_PROTECTED_ENDPOINTS.has(p) && req.method === "POST") {
+    // AI API Key endpoints (Gemini / OpenAI)
+    if (p === "/api/ai/status" && req.method === "GET") {
+      return sendJson(res, 200, { ok: true, ...aiClient.getPublicAiStatus() });
+    }
+    if (p === "/api/ai/config" && req.method === "POST") {
+      const body = await readJsonBody(req, 100_000);
+      const st = body.action === "clear"
+        ? aiClient.clearAiKey(body.provider)
+        : aiClient.saveAiConfig(body);
+      return sendJson(res, 200, { ok: true, ...st });
+    }
+    if (p === "/api/ai/test" && req.method === "POST") {
+      const body = await readJsonBody(req, 100_000);
+      const r = await aiClient.testAiConnection(body);
+      return sendJson(res, 200, r);
+    }
+    if (p === "/api/ai/generate-script" && req.method === "POST") {
+      return await handleAiGenerateScript(req, res);
+    }
+
+    // Server-side PRO license enforcement (active in commercial release builds only; open in dev/GitHub clone)
+    if (LICENSE_ENFORCED && PRO_PROTECTED_ENDPOINTS.has(p) && req.method === "POST") {
       const st = licenseCore.getLicenseStatus();
       if (!st.valid) {
         return sendJson(res, 402, {
@@ -1694,10 +1834,10 @@ http.createServer(async (req, res) => {
     if (p === "/api/gdrive-status" && req.method === "GET") return await handleGDriveStatus(req, res);
     if (p === "/api/upload-gdrive" && req.method === "POST") return await handleUploadGDrive(req, res);
 
-    // Static files (STRICTLY block seller-admin, private keys, license.key!)
+    // Static files (STRICTLY block .env, seller-admin, private keys, license.key!)
     const rel = p === "/" ? "index.html" : p.replace(/^\/+/, "");
     const lowerRel = rel.toLowerCase();
-    if (lowerRel.startsWith("seller-admin") || lowerRel.endsWith(".pem") || lowerRel.endsWith(".key") || lowerRel.includes("private")) {
+    if (lowerRel === ".env" || lowerRel.startsWith(".env.") || lowerRel.includes("/.env") || lowerRel.startsWith("seller-admin") || lowerRel.endsWith(".pem") || lowerRel.endsWith(".key") || lowerRel.includes("private")) {
       res.writeHead(403);
       return res.end("Forbidden");
     }

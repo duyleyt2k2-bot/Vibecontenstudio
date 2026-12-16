@@ -1,13 +1,19 @@
-# Vibe Content Studio
+# Vibe Content Studio · Clean 3-Step AI Video Maker
 
-Công cụ desktop gọn nhẹ (HTML/CSS/JS thuần + Node.js + Python FFmpeg) hỗ trợ nghiên cứu 15 ngách US (18–40), viết kịch bản gốc `+7%` chuẩn TikTok Creator Rewards, tạo giọng đọc Mỹ thật và dựng video dọc `9:16` (Blockframe 3D Cinema, Nhân vật Đạo Diễn 6 khớp, Cắt ghép Người Thật).
+Ứng dụng tạo video dọc `9:16` tối giản theo đúng **3 bước** sử dụng trực tiếp **Google Gemini API Key** hoặc **OpenAI API Key** (không phụ thuộc agent ngoài máy).
 
-## Cài đặt nhanh (Windows)
+## Luồng hoạt động (3 Bước)
 
-1. Cài **Node.js** và **Python 3.10+**.
-2. Chạy file `1-Cai-Dat-Lan-Dau.bat` (chỉ chạy 1 lần duy nhất để cài `edge-tts`, `Pillow`, `numpy`, `imageio-ffmpeg`).
-3. Mở ứng dụng bằng `Vibe-Content-Studio.vbs` (hoặc `start-studio.bat`).
+1. **Bước 1 · Ý tưởng & AI:** Chọn 1 trong 15 ngách US, nhập chủ đề hoặc dán link YouTube/TikTok → AI dùng API Key viết kịch bản gốc mới 100% (dài hơn `+7%`, chuẩn TikTok Creator Rewards `>= 65s`).
+2. **Bước 2 · Kịch bản & Nhân vật:** Duyệt/sửa 5 cảnh thoại, chọn phong cách nhân vật (`Blockframe 3D Cinema`, `Người Đất Sét 3D`, `Người Thật`, `Samurai`, `Thám Tử Noir`...) & giọng đọc Mỹ → Xem nháp 9:16.
+3. **Bước 3 · Xuất MP4:** Render trực tiếp file `.mp4` (giọng đọc Mỹ + nhạc nền sạch + phụ đề) và tải về máy.
 
-## Lưu ý bảo mật
+## Cài đặt & Cấu hình API Key
 
-- File khóa bí mật (`seller-admin/`, `private.pem`, `license.key`) và thư mục xuất video nặng (`exports/`, `broll-library/`, `release-for-buyers/`) đã được chặn sẵn trong `.gitignore` để không bao giờ bị lộ lên GitHub.
+1. Cài **Node.js 18+** và **Python 3.10+**.
+2. Chạy `1-Cai-Dat-Lan-Dau.bat` (cài thư viện Python & FFmpeg 1 lần duy nhất).
+3. Cấu hình API Key theo 1 trong 2 cách:
+   - **Cách A (trên giao diện):** Mở app bằng `start-studio.bat` (hoặc `Vibe-Content-Studio.vbs`) → bấm nút **⚙️ Cài đặt API Key** ở góc trên → dán **Gemini API Key** (lấy miễn phí tại `aistudio.google.com/apikey`) hoặc **OpenAI API Key** → bấm **Kiểm tra kết nối** → **Lưu**.
+   - **Cách B (file `.env`):** Copy `.env.example` thành `.env` và điền `GEMINI_API_KEY=...` (hoặc `OPENAI_API_KEY=...`).
+
+> **Bảo mật:** File `.env` đã bị chặn trong `.gitignore` và server chặn `HTTP 403` nên API Key không bao giờ bị đẩy lên GitHub hay lộ ra ngoài.
