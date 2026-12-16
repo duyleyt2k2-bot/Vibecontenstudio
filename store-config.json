@@ -1,0 +1,43 @@
+{
+  "brandName": "Vibe Content Studio PRO",
+  "sellerName": "Vibe Studio Official",
+  "contactZalo": "Zalo / Telegram: 09xx.xxx.xxx (Sửa trong Admin Tạo Key)",
+  "contactNote": "Gửi Mã Máy (Machine ID) + ảnh chuyển khoản để nhận Key bản quyền kích hoạt ngay trong 2 phút.",
+  "buyUrl": "",
+  "bankInfo": "Ngân hàng: [Điền tên ngân hàng] · STK: [Điền STK] · Chủ TK: [Điền tên bạn]",
+  "plans": [
+    {
+      "id": "STARTER",
+      "name": "Gói Tháng (30 ngày)",
+      "price": "299.000đ",
+      "badge": "Bắt đầu nhanh",
+      "features": [
+        "10 ngách US + Quét YouTube & TikTok",
+        "Cắt ghép Video Người Thật 9:16 + 6 giọng Mỹ",
+        "Xuất CapCut Desktop & Google Drive"
+      ]
+    },
+    {
+      "id": "PRO",
+      "name": "Gói 1 Năm (365 ngày)",
+      "price": "1.490.000đ",
+      "badge": "Bán chạy nhất",
+      "features": [
+        "Mở khóa toàn bộ tính năng PRO",
+        "Đồng bộ B-Roll người thật 10 ngách + ngách riêng",
+        "Vòng lặp tự sửa >= 96 điểm + cập nhật miễn phí"
+      ]
+    },
+    {
+      "id": "AGENCY",
+      "name": "Gói Vĩnh Viễn (Lifetime)",
+      "price": "2.990.000đ",
+      "badge": "Mua 1 lần dùng mãi",
+      "features": [
+        "Sử dụng trọn đời không cần gia hạn",
+        "Tặng trọn bộ Hướng dẫn A–Z kèm ảnh minh họa",
+        "Ưu tiên mọi tính năng nâng cấp mới"
+      ]
+    }
+  ]
+}

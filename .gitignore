@@ -1,0 +1,28 @@
+# ============================================================
+# BAO MAT TUYET DOI - KHONG BAO GIO DAY LEN GITHUB!
+# ============================================================
+seller-admin/
+*private*.pem
+*.key
+license.key
+.env
+.env.*
+
+# ============================================================
+# FILE NANG / TAM / BAN DONG GOI THUONG MAI
+# ============================================================
+exports/
+broll-library/
+release-for-buyers/
+__pycache__/
+*.pyc
+*.pyo
+node_modules/
+*.mp4
+*.webm
+*.wav
+*.mp3
+*.zip
+*.log
+.DS_Store
+Thumbs.db
