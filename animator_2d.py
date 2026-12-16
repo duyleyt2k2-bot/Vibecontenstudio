@@ -225,22 +225,13 @@ def draw_foreground_cinema_fx(draw, visual_style, t, shot_progress, is_closeup):
             col = (255, 198, 92, 42) if k % 2 == 0 else (72, 212, 255, 38)
             draw.ellipse([bx - 22, by - 22, bx + 22, by + 22], fill=col)
 
-    elif visual_style in ("cyber_samurai", "animal"):
-        # Drifting foreground Sakura petals + warm golden embers!
-        for k in range(16):
-            px = int((k * 89 + t * (95 + (k % 3) * 35) + math.sin(t * 2.5 + k) * 35) % (W + 60)) - 30
-            py = int((k * 113 + t * (120 + (k % 4) * 28)) % (H + 60)) - 30
-            sz = 9 + (k % 3) * 4
-            col = (255, 168, 208, 185) if k % 3 != 0 else (255, 224, 128, 150)
-            draw.ellipse([px, py, px + sz, py + int(sz * 0.65)], fill=col)
-
-    elif visual_style != "stickman":
-        # Subtle cinema golden/violet dust motes floating in front of lens
-        for k in range(12):
+    elif visual_style != "stickman" and visual_style not in ("cyber_samurai", "animal"):
+        # Subtle cinema dust motes only (falling petals/leaves removed for clean cinema look)
+        for k in range(10):
             dx = int((k * 107 + math.sin(t * 1.1 + k) * 48) % W)
             dy = int((H - ((k * 149 + t * 48) % H)))
-            r = 4 + (k % 3) * 3
-            draw.ellipse([dx - r, dy - r, dx + r, dy + r], fill=(255, 220, 240, 62))
+            r = 3 + (k % 2) * 2
+            draw.ellipse([dx - r, dy - r, dx + r, dy + r], fill=(255, 220, 240, 48))
 
     # Dramatic subtle Cinema Letterbox bars when camera pushes into Close-Up!
     bar_h = int(26 * ease_out(shot_progress * 2.5)) if is_closeup else 10

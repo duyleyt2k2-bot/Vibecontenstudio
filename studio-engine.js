@@ -505,20 +505,13 @@
     }
     ctx.restore();
 
-    // Foreground 3D Parallax FX (Rain / Sakura Petals / Cinema Letterbox!)
+    // Foreground 3D Parallax FX (Rain / Cinema Letterbox — falling petals/leaves removed!)
     if (vStyle === "noir_detective") {
       ctx.strokeStyle = "rgba(180, 220, 255, 0.30)"; ctx.lineWidth = 2;
       for (let k = 0; k < 22; k++) {
         const rx = ((k * 73 - t * 300) % (W + 120) + (W + 120)) % (W + 120) - 60;
         const ry = (k * 131 + t * 880) % (H + 120) - 60;
         ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx - 12, ry + 38); ctx.stroke();
-      }
-    } else if (vStyle === "cyber_samurai" || vStyle === "animal") {
-      for (let k = 0; k < 14; k++) {
-        const px = (k * 89 + t * (90 + (k % 3) * 30)) % (W + 50) - 25;
-        const py = (k * 113 + t * (115 + (k % 4) * 25)) % (H + 50) - 25;
-        ctx.fillStyle = k % 3 ? "rgba(255, 168, 208, 0.72)" : "rgba(255, 224, 128, 0.6)";
-        ctx.beginPath(); ctx.ellipse(px, py, 8, 5, t + k, 0, Math.PI * 2); ctx.fill();
       }
     }
     if (!isPaper && isClose) {

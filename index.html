@@ -82,8 +82,8 @@
         <rect x="134" y="22" width="16" height="122" fill="#b82949"/>
         <rect x="86" y="22" width="12" height="26" fill="#23122d"/>
       </g>
-      <!-- Overhanging Sakura Blossom Branches (Top Corners) -->
-      <g class="jp-branch-sway">
+      <!-- Overhanging Sakura Blossom Branches (Static Top Corners) -->
+      <g>
         <path d="M-10 40 Q140 70 295 148" stroke="#2c162f" stroke-width="10" fill="none" stroke-linecap="round"/>
         <path d="M110 74 Q180 128 240 185" stroke="#2c162f" stroke-width="6" fill="none" stroke-linecap="round"/>
         <g fill="#ff9bc7" opacity="0.86">
@@ -94,7 +94,7 @@
           <circle cx="115" cy="58" r="13"/><circle cx="170" cy="95" r="14"/><circle cx="235" cy="128" r="12"/>
         </g>
       </g>
-      <g class="jp-branch-sway-r">
+      <g>
         <path d="M1610 55 Q1475 88 1345 152" stroke="#2c162f" stroke-width="9" fill="none" stroke-linecap="round"/>
         <g fill="#ff9bc7" opacity="0.82">
           <circle cx="1515" cy="82" r="24"/><circle cx="1450" cy="106" r="22"/><circle cx="1385" cy="136" r="19"/>
@@ -105,7 +105,6 @@
       </g>
     </svg>
   </div>
-  <canvas id="sakura-canvas" aria-hidden="true"></canvas>
 
   <header class="topbar">
     <div class="wrap topbar-inner">
@@ -123,7 +122,6 @@
         <button type="button" class="tab" data-tab="policy">Bước 4 · ✅ Duyệt &ge;96 &amp; Drive</button>
         <button type="button" class="tab" data-tab="skills">Skill &amp; Token</button>
         <a class="tab" href="./HUONG-DAN-A-Z.html" target="_blank" rel="noopener" style="text-decoration:none;border-color:rgba(16,185,129,.45);color:#6ee7b7">📘 Hướng dẫn A-Z</a>
-        <button type="button" class="tab" id="btn-toggle-jp-fx" style="border-color:rgba(255,126,179,.5);color:#ffb3d9">🌸 Nền Nhật: Bật</button>
         <button type="button" class="tab" id="btn-license-status" style="border-color:rgba(255,190,79,.5);color:#ffbe4f">🔑 Bản Quyền</button>
       </nav>
     </div>
@@ -908,7 +906,6 @@
 
   <script src="./data.js"></script>
   <script src="./studio-engine.js"></script>
-  <script src="./jp-sakura.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
