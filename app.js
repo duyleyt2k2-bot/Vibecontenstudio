@@ -374,12 +374,22 @@
     $("#duration-pill").textContent = `~${Math.round(totalSec)}s · ${(p.scenes || []).length} cảnh`;
     $("#script-summary-vi").textContent = p.summaryVi || "Chỉnh sửa lời thoại tiếng Anh bên dưới nếu muốn, rồi bấm Tạo Video MP4 Ngay.";
 
+    const poseOptions = [
+      ["talk", "🗣 Nói"],
+      ["cry", "😢 Khóc / Buồn"],
+      ["angry", "😠 Tức giận"],
+      ["shock", "😲 Sốc"],
+      ["happy", "🎉 Vui"],
+      ["phone", "📱 Cầm ĐT"]
+    ];
     const list = $("#scene-editor-list");
     list.innerHTML = (p.scenes || []).map((sc, i) => `
       <div class="scene-card-mini">
         <div class="row-between" style="margin:0">
-          <strong style="font-size:12.5px;color:var(--accent-2)">${esc(sc.label || `Cảnh ${i + 1}`)}</strong>
-          <small class="muted">~${sc.dur || 10}s · ${esc(sc.cameraShot || "wide")}</small>
+          <strong style="font-size:12.5px;color:var(--accent-2)">${esc(sc.label || `Cảnh ${i + 1}`)} <small class="muted" style="font-weight:400">(~${sc.dur || 10}s)</small></strong>
+          <select data-scene-pose="${i}" style="width:auto;margin:0;padding:4px 8px;font-size:12px" title="Lệnh cảm xúc cho nhân vật ở cảnh này">
+            ${poseOptions.map(([v, l]) => `<option value="${v}" ${(sc.pose || "talk") === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
         </div>
         <textarea rows="2" data-scene-spoken="${i}" style="margin:0;font-size:13px">${esc(sc.spoken || sc.body || "")}</textarea>
       </div>
@@ -394,6 +404,16 @@
     state.plan.scenes[i].spoken = ta.value;
     state.plan.scenes[i].body = ta.value.slice(0, 150);
     persistState();
+  });
+
+  $("#scene-editor-list").addEventListener("change", (e) => {
+    const sel = e.target.closest("[data-scene-pose]");
+    if (!sel) return;
+    const i = Number(sel.dataset.scenePose);
+    if (!state.plan.scenes[i]) return;
+    state.plan.scenes[i].pose = sel.value;
+    persistState();
+    drawPreviewFrame();
   });
 
   async function syncBrollIfNeeded() {

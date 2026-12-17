@@ -949,6 +949,14 @@ window.VIBE_DATA = {
       desc: "Dựng 3D THẬT có chiều sâu (Phố Hoàng Hôn, Rừng Đêm Tháp Đen, Xa Lộ Đêm, Phòng Đạo Diễn) + Nhân vật Người Hộp 12 khớp chuẩn 7 nguyên tắc Đạo Diễn + phụ đề 1–2 chữ sạch không rác màn hình!"
     },
     {
+      id: "nhan_vat_a",
+      group: "Nhân Vật Của Bạn · Đạo Diễn Cảm Xúc",
+      icon: "🧑",
+      name: "Nhân Vật A (Ảnh Bạn Tự Tạo · assets/characters/nhan_vat_a)",
+      cutSec: 4.2,
+      desc: "Ném ảnh nhân vật bạn tạo từ Muse vào thư mục assets/characters/nhan_vat_a/ (talk, cry, angry, shock, happy, phone) — tool tự tách nền, tách khớp và diễn theo lệnh cảm xúc (khóc/giận/sốc/vui)!"
+    },
+    {
       id: "wwe_stickman_3d",
       group: "Nhân Vật 3D Điện Ảnh (Đạo Diễn)",
       icon: "🤼",

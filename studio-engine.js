@@ -291,11 +291,11 @@
   }
 
   // Preload real Studio-quality transparent character sprites (28 poses across 7 studio characters)
-  const CINEMA_2D_SET = new Set(["blockframe_3d", "wwe_stickman_3d", "stickman", "boxman", "clay", "animal", "noir_detective", "cyber_samurai"]);
+  const CINEMA_2D_SET = new Set(["blockframe_3d", "nhan_vat_a", "wwe_stickman_3d", "stickman", "boxman", "clay", "animal", "noir_detective", "cyber_samurai"]);
   const CHAR_SPRITES = {};
-  ["stickman", "boxman", "clay", "animal", "anime_host", "noir_detective", "cyber_samurai"].forEach((st) => {
+  ["nhan_vat_a", "stickman", "boxman", "clay", "animal", "anime_host", "noir_detective", "cyber_samurai"].forEach((st) => {
     CHAR_SPRITES[st] = {};
-    ["talk", "shock", "phone", "happy"].forEach((pose) => {
+    ["talk", "cry", "angry", "shock", "phone", "happy"].forEach((pose) => {
       const im = new Image();
       im.src = `./assets/characters/${st}/${pose}.png`;
       CHAR_SPRITES[st][pose] = im;
@@ -308,8 +308,12 @@
   }
 
   function drawStudioSpritePreview(ctx, style, pose, cx, footY, targetH, t, flip = false, jump = false, isPaper = false, shotLocalT = 1.0, slideDir = 0) {
-    const im = CHAR_SPRITES[style]?.[pose] || CHAR_SPRITES[style]?.talk;
-    if (!im || !im.complete || !im.naturalWidth) return;
+    const pick = (st, p) => {
+      const c = CHAR_SPRITES[st]?.[p];
+      return (c && c.complete && c.naturalWidth) ? c : null;
+    };
+    const im = pick(style, pose) || pick(style, "talk") || (style === "nhan_vat_a" ? (pick("boxman", pose) || pick("boxman", "talk")) : null);
+    if (!im) return;
     // Silky-smooth continuous 60fps time (NEVER quantized to 10fps stutter!)
     const at = t;
     const enterU = easeOutCubic(clamp(shotLocalT / 0.45, 0, 1));

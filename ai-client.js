@@ -276,9 +276,10 @@ Return STRICT JSON with this exact schema:
       "title": "THE TRAP MOST PEOPLE MISS",
       "spoken": "35-45 spoken English words: explain the hidden problem and open a curiosity loop.",
       "action": "brain_trap",
-      "pose": "talk",
+      "pose": "cry",
       "cameraShot": "closeup"
     },
+    (Allowed pose values: "talk", "cry", "angry", "shock", "happy", "phone" — pick the exact genuine emotion matching each scene's story!)
     {
       "type": "chart",
       "label": "03 · PROOF & CONTRAST",
@@ -327,7 +328,7 @@ Return STRICT JSON with this exact schema:
 
   const validTypes = ["focal", "context", "chart", "steps", "verdict"];
   const validActions = new Set(["scroll_phone", "brain_trap", "eureka_reveal", "versus_battle", "office_laptop", "steps_climb", "brain_charge", "save_celebrate"]);
-  const validPoses = new Set(["talk", "shock", "phone", "happy"]);
+  const validPoses = new Set(["talk", "cry", "angry", "shock", "phone", "happy"]);
   const validShots = new Set(["wide", "closeup", "track", "hero"]);
 
   const scenes = rawScenes.slice(0, 6).map((sc, idx) => {

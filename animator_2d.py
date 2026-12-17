@@ -38,7 +38,7 @@ def get_director_volumetric_fx(visual_style):
     _VOL_FX_CACHE[visual_style] = ov
     return ov
 
-CINEMA_2D_STYLES = ("stickman", "boxman", "clay", "animal", "noir_detective", "cyber_samurai")
+CINEMA_2D_STYLES = ("nhan_vat_a", "stickman", "boxman", "clay", "animal", "noir_detective", "cyber_samurai")
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
@@ -58,14 +58,93 @@ def spring_out(t):
         return 1.0
     return 1.0 - math.exp(-6.0 * t) * math.cos(t * 5.2)
 
+def _auto_remove_solid_bg(im_rgba):
+    """If user drops a Muse/AI image with a solid white/uniform background, cleanly flood-fill remove exterior background."""
+    arr = np.array(im_rgba)
+    h, w, _ = arr.shape
+    if h < 16 or w < 16:
+        return im_rgba
+    # Check if 4 corners are already transparent
+    corners = [arr[2, 2], arr[2, w - 3], arr[h - 3, 2], arr[h - 3, w - 3]]
+    if all(int(c[3]) < 30 for c in corners):
+        return im_rgba
+    # Check if corners share a similar solid background color (white / studio backdrop)
+    bg_rgb = np.mean([c[:3].astype(np.float32) for c in corners], axis=0)
+    if max(float(np.linalg.norm(c[:3].astype(np.float32) - bg_rgb)) for c in corners) > 48.0:
+        return im_rgba
+
+    # Fast exterior BFS flood-fill (protects white eyes / white shirts INSIDE the character!)
+    from collections import deque
+    rgb = arr[:, :, :3].astype(np.float32)
+    dist = np.linalg.norm(rgb - bg_rgb[None, None, :], axis=2)
+    bg_like = dist < 38.0
+    visited = np.zeros((h, w), dtype=bool)
+    q = deque()
+    for x in range(w):
+        if bg_like[0, x]: visited[0, x] = True; q.append((0, x))
+        if bg_like[h - 1, x]: visited[h - 1, x] = True; q.append((h - 1, x))
+    for y in range(h):
+        if bg_like[y, 0] and not visited[y, 0]: visited[y, 0] = True; q.append((y, 0))
+        if bg_like[y, w - 1] and not visited[y, w - 1]: visited[y, w - 1] = True; q.append((y, w - 1))
+
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and bg_like[ny, nx]:
+                visited[ny, nx] = True
+                q.append((ny, nx))
+
+    out = arr.copy()
+    out[visited, 3] = 0
+    # Crop tightly around remaining character
+    ys, xs = np.where(out[:, :, 3] > 20)
+    if len(xs) > 10:
+        pad = 6
+        x0, y0 = max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad)
+        x1, y1 = min(w, int(xs.max()) + pad + 1), min(h, int(ys.max()) + pad + 1)
+        out = out[y0:y1, x0:x1]
+    return Image.fromarray(out, mode="RGBA")
+
+
+def _find_sprite_file(style, pose):
+    folder = os.path.join(ASSETS_CHAR_DIR, style)
+    if not os.path.isdir(folder):
+        return None
+    fallback_order = {
+        "cry": ["cry", "sad", "shock", "talk"],
+        "angry": ["angry", "mad", "shock", "talk"],
+        "shock": ["shock", "talk"],
+        "happy": ["happy", "talk"],
+        "phone": ["phone", "talk"],
+        "talk": ["talk", "happy", "shock"]
+    }.get(pose, [pose, "talk"])
+    exts = (".png", ".webp", ".jpg", ".jpeg")
+
+    for name in fallback_order:
+        for ext in exts:
+            cand = os.path.join(folder, name + ext)
+            if os.path.exists(cand):
+                return cand
+    # Last resort: pick the first image file user dropped into nhan_vat_a/
+    for f in sorted(os.listdir(folder)):
+        if f.lower().endswith(exts):
+            return os.path.join(folder, f)
+    return None
+
+
 def load_sprite(style, pose):
     key = (style, pose)
     if key in _SPRITE_CACHE:
         return _SPRITE_CACHE[key]
-    p = os.path.join(ASSETS_CHAR_DIR, style, f"{pose}.png")
-    if not os.path.exists(p):
-        p = os.path.join(ASSETS_CHAR_DIR, style, "talk.png")
-    im = Image.open(p).convert("RGBA") if os.path.exists(p) else None
+    p = _find_sprite_file(style, pose)
+    if not p and style == "nhan_vat_a":
+        # Safe placeholder until user drops their own Muse images into assets/characters/nhan_vat_a/
+        p = _find_sprite_file("boxman", pose)
+    im = None
+    if p and os.path.exists(p):
+        im = Image.open(p).convert("RGBA")
+        if style == "nhan_vat_a":
+            im = _auto_remove_solid_bg(im)
     _SPRITE_CACHE[key] = im
     return im
 
@@ -510,8 +589,27 @@ def paste_animated_sprite(canvas, style, pose, cx, foot_y, target_h, t, talk_amp
         dr.ellipse([int(root_x - sh_rx * 1.15), int(foot_y - sh_ry * 1.15), int(root_x + sh_rx * 1.15), int(foot_y + sh_ry * 1.15)], fill=(4, 6, 16, 62))
         dr.ellipse([int(root_x - sh_rx * 0.8), int(foot_y - sh_ry * 0.8), int(root_x + sh_rx * 0.8), int(foot_y + sh_ry * 0.8)], fill=(4, 6, 16, 108))
 
-    # Calm expressive torso lean (subtle, never mechanical!)
-    torso_ang = (math.sin(anim_t * 0.85) * 1.45 + (amp - 0.22) * 1.65) * dir_sign
+    # Calm expressive torso lean + EMOTION ACTING ENGINE (cry / angry / shock / happy / talk!)
+    is_cry = (pose == "cry")
+    is_angry = (pose == "angry")
+    is_shock = (pose == "shock")
+
+    if is_cry:
+        # Subtle sobbing shoulder tremble + slightly slumped posture
+        sob = math.sin(anim_t * 5.2) * 0.65
+        torso_ang = (-2.6 + sob) * dir_sign
+        breath_y = math.sin(anim_t * 2.6) * (target_h * 0.008) - (target_h * 0.012)
+        root_y = foot_y - waist_from_feet - walk_bob - breath_y
+    elif is_angry:
+        # Forward assertive lean + tense breathing
+        torso_ang = (3.4 + math.sin(anim_t * 3.2) * 1.1 + amp * 1.6) * dir_sign
+    elif is_shock:
+        # Subtle initial recoil settled smoothly by gravity
+        recoil = (1.0 - ease_out(clamp(shot_local_t / 0.55, 0.0, 1.0))) * 3.8
+        torso_ang = (-1.6 - recoil) * dir_sign
+    else:
+        torso_ang = (math.sin(anim_t * 0.85) * 1.45 + (amp - 0.22) * 1.65) * dir_sign
+
     torso_sy = base_scale * (1.0 + breathe + amp * 0.007)
     torso_sx = base_scale * (1.0 - breathe * 0.3)
 
@@ -560,8 +658,13 @@ def paste_animated_sprite(canvas, style, pose, cx, foot_y, target_h, t, talk_amp
     if rig["has_arms"]:
         _paste_part_at_pivot(canvas, rig["l_arm"], rig["l_shoulder"], l_sh_w, l_arm_ang, torso_sx, torso_sy)
 
-    # 5) Articulated Head (subtle purposeful nod with inertia + natural blink + calm speech mouth)
-    head_ang = torso_ang * 0.65 + (math.sin(anim_t * 1.15 - 0.35) * 2.4 + (amp - 0.2) * 2.2) * dir_sign
+    # 5) Articulated Head (emotion-driven posture: bow down on cry, tense forward on angry, subtle nod on talk!)
+    if is_cry:
+        head_ang = torso_ang * 0.7 - (5.8 + math.sin(anim_t * 2.6) * 1.6) * dir_sign
+    elif is_angry:
+        head_ang = torso_ang * 0.8 + (2.5 + math.sin(anim_t * 4.0) * 1.2) * dir_sign
+    else:
+        head_ang = torso_ang * 0.65 + (math.sin(anim_t * 1.15 - 0.35) * 2.4 + (amp - 0.2) * 2.2) * dir_sign
 
     face_fn = None
     if rig.get("face_fx"):
@@ -590,6 +693,38 @@ def paste_animated_sprite(canvas, style, pose, cx, foot_y, target_h, t, talk_amp
         face_fn = _draw_face_life
 
     _paste_part_at_pivot(canvas, rig["head"], rig["neck"], neck_w, head_ang, base_scale, base_scale, extra_draw_fn=face_fn)
+
+    # 6) Emotion-driven visual cues (physical falling teardrops for "cry", subtle warm tension aura for "angry")
+    if is_cry:
+        # Cool melancholic mist + physically accelerating falling teardrops from both eyes!
+        head_top_y = neck_w[1] - rig["neck"][1] * base_scale
+        eye_y = head_top_y + rig["neck"][1] * base_scale * 0.58
+        eye_span = rig["w"] * base_scale * 0.14
+        tear_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        tdr = ImageDraw.Draw(tear_ov, "RGBA")
+        for side_i, side in enumerate((-1, 1)):
+            for drop_k in range(2):
+                # Physical gravity drop cycle (u in 0..1 -> y = y0 + g*u^2)
+                u = (anim_t * 0.65 + side_i * 0.32 + drop_k * 0.5) % 1.0
+                tx = int(neck_w[0] + side * eye_span + math.sin(u * 4.0) * 2.0)
+                ty = int(eye_y + (u * u) * (target_h * 0.34))
+                al = int(math.sin(u * math.pi) * 215)
+                if al > 12:
+                    r_w = 5
+                    r_h = 8
+                    tdr.polygon([(tx, ty - r_h - 3), (tx - r_w, ty), (tx + r_w, ty)], fill=(140, 215, 255, al))
+                    tdr.ellipse([tx - r_w, ty - r_w, tx + r_w, ty + r_w], fill=(165, 230, 255, al))
+                    tdr.ellipse([tx - 2, ty - 2, tx + 1, ty + 1], fill=(255, 255, 255, min(240, al + 30)))
+        canvas.alpha_composite(tear_ov)
+    elif is_angry:
+        # Subtle dramatic crimson rim tension pulse near head/shoulders
+        ang_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        adr = ImageDraw.Draw(ang_ov, "RGBA")
+        pulse = 0.6 + 0.4 * math.sin(anim_t * 4.5)
+        al = int(42 * pulse)
+        ax, ay = int(neck_w[0]), int(neck_w[1] - target_h * 0.12)
+        adr.ellipse([ax - 135, ay - 135, ax + 135, ay + 135], fill=(255, 68, 72, al))
+        canvas.alpha_composite(ang_ov)
 
 def draw_clean_wrapped_title(draw, title, font, is_paper=False):
     words = str(title or "").upper().split()
@@ -650,9 +785,9 @@ def render_2d_action_frame(visual_style, sc, p, local_t, total_t, total_sec, met
         shot_local_t = local_t - shot_idx * SHOT_LEN
         shot_p = ease_in_out_sine(clamp(shot_local_t / SHOT_LEN, 0.0, 1.0))
 
-    action = sc.get("overrideAction") or pick_action_for_scene(sc, shot_idx)
-    override_pose = sc.get("overridePose") or ""
-    override_shot = sc.get("overrideShot") or ""
+    action = sc.get("overrideAction") or sc.get("action") or pick_action_for_scene(sc, shot_idx)
+    override_pose = sc.get("overridePose") or sc.get("pose") or ""
+    override_shot = sc.get("overrideShot") or sc.get("cameraShot") or ""
     is_paper = (visual_style == "stickman")
 
     # Silky-smooth Director Virtual Dolly Camera (ZERO shake, purposeful push-in!)

@@ -266,6 +266,34 @@ def cover_resize(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
     return res.crop((x0, y0, x0 + target_w, y0 + target_h))
 
 
+def ken_burns_crop_with_box(
+    base: Image.Image,
+    out_w: int,
+    out_h: int,
+    zoom: float,
+    focus_x: float = 0.5,
+    focus_y: float = 0.5,
+    shake_x: float = 0.0,
+    shake_y: float = 0.0,
+) -> Tuple[Image.Image, Tuple[float, float, float, float]]:
+    """Fast high-quality sub-pixel pan/zoom crop returning (image, normalized_box=(nx0, ny0, ncw, nch))."""
+    bw, bh = base.size
+    zoom = max(1.0, zoom)
+    cw = bw / zoom
+    ch = bh / zoom
+    cx = bw * focus_x + shake_x * (bw / out_w)
+    cy = bh * focus_y + shake_y * (bh / out_h)
+    x0 = clamp(cx - cw / 2.0, 0.0, bw - cw)
+    y0 = clamp(cy - ch / 2.0, 0.0, bh - ch)
+    img = base.transform(
+        (out_w, out_h),
+        Image.Transform.EXTENT,
+        (x0, y0, x0 + cw, y0 + ch),
+        resample=Image.Resampling.BILINEAR,
+    )
+    return img, (x0 / bw, y0 / bh, cw / bw, ch / bh)
+
+
 def ken_burns_crop(
     base: Image.Image,
     out_w: int,
@@ -277,20 +305,8 @@ def ken_burns_crop(
     shake_y: float = 0.0,
 ) -> Image.Image:
     """Fast high-quality sub-pixel pan/zoom crop from base image."""
-    bw, bh = base.size
-    zoom = max(1.0, zoom)
-    cw = bw / zoom
-    ch = bh / zoom
-    cx = bw * focus_x + shake_x * (bw / out_w)
-    cy = bh * focus_y + shake_y * (bh / out_h)
-    x0 = clamp(cx - cw / 2.0, 0.0, bw - cw)
-    y0 = clamp(cy - ch / 2.0, 0.0, bh - ch)
-    return base.transform(
-        (out_w, out_h),
-        Image.Transform.EXTENT,
-        (x0, y0, x0 + cw, y0 + ch),
-        resample=Image.Resampling.BILINEAR,
-    )
+    img, _ = ken_burns_crop_with_box(base, out_w, out_h, zoom, focus_x, focus_y, shake_x, shake_y)
+    return img
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +451,35 @@ def _trim_and_compact_speech(
     return out, new_words
 
 
+async def _synth_single_phrase(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    max_sil: float,
+) -> Tuple[np.ndarray, List[WordTiming]]:
+    comm = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+        boundary="WordBoundary",
+    )
+    mp3 = bytearray()
+    words: List[WordTiming] = []
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            mp3.extend(chunk["data"])
+        elif chunk["type"] == "WordBoundary":
+            s = chunk["offset"] / 1e7
+            d = chunk["duration"] / 1e7
+            words.append(WordTiming(chunk["text"], s, s + d))
+    audio = _decode_mp3_bytes_to_f32(bytes(mp3))
+    audio, words = _trim_and_compact_speech(audio, words, max_internal_silence=max_sil)
+    words = _reattach_punctuation(text, words)
+    return audio, words
+
+
 async def _synthesize_all_segments(manifest: Dict[str, Any]) -> List[SegmentAudio]:
     tts_cfg = manifest["tts"]
     voice = tts_cfg.get("voice", "en-GB-RyanNeural")
@@ -444,27 +489,31 @@ async def _synthesize_all_segments(manifest: Dict[str, Any]) -> List[SegmentAudi
 
     results: List[SegmentAudio] = []
     for sc in manifest["scenes"]:
-        text = sc["narration"].strip()
-        comm = edge_tts.Communicate(
-            text=text,
-            voice=voice,
-            rate=rate,
-            pitch=pitch,
-            boundary="WordBoundary",
-        )
-        mp3 = bytearray()
-        words: List[WordTiming] = []
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                mp3.extend(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                s = chunk["offset"] / 1e7
-                d = chunk["duration"] / 1e7
-                words.append(WordTiming(chunk["text"], s, s + d))
-        audio = _decode_mp3_bytes_to_f32(bytes(mp3))
-        audio, words = _trim_and_compact_speech(audio, words, max_internal_silence=max_sil)
-        # Re-attach punctuation from original narration text onto WordBoundary tokens
-        words = _reattach_punctuation(text, words)
+        sc_rate = sc.get("tts_rate", rate)
+        sc_pitch = sc.get("tts_pitch", pitch)
+        sc_max_sil = float(sc.get("max_internal_silence", max_sil))
+        parts = sc.get("narration_parts")
+        if parts and isinstance(parts, list):
+            part_gap = float(sc.get("part_gap", 0.16))
+            gap_samples = np.zeros(int(round(part_gap * SR)), dtype=np.float32)
+            chunks: List[np.ndarray] = []
+            all_words: List[WordTiming] = []
+            cursor_sec = 0.0
+            for pi, ptxt in enumerate(parts):
+                paudio, pwords = await _synth_single_phrase(str(ptxt).strip(), voice, sc_rate, sc_pitch, sc_max_sil)
+                for w in pwords:
+                    all_words.append(WordTiming(w.text, w.start + cursor_sec, w.end + cursor_sec))
+                chunks.append(paudio)
+                cursor_sec += len(paudio) / SR
+                if pi < len(parts) - 1 and len(gap_samples) > 0:
+                    chunks.append(gap_samples)
+                    cursor_sec += part_gap
+            audio = np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float32)
+            words = all_words
+        else:
+            text = sc["narration"].strip()
+            audio, words = await _synth_single_phrase(text, voice, sc_rate, sc_pitch, sc_max_sil)
+
         results.append(
             SegmentAudio(
                 scene_id=sc["id"],
@@ -507,6 +556,23 @@ def calibrate_timeline(segments: List[SegmentAudio], manifest: Dict[str, Any]) -
     target_ideal = float(vid.get("target_ideal_sec", 63.0))
     final_black = float(manifest.get("final_black_sec", 0.40))
 
+    # Optional precision per-scene target_dur mode (used by high-retention rapid-cut episodes like Ep02+)
+    has_target_durs = any("target_dur" in sc for sc in manifest["scenes"])
+    if has_target_durs:
+        for seg, sc in zip(segments, manifest["scenes"]):
+            td = sc.get("target_dur")
+            if td is None:
+                continue
+            td = float(td)
+            min_post = float(sc.get("min_post_pad", 0.10))
+            avail_speech = max(0.40, td - seg.pre_pad - min_post)
+            if seg.speech_dur > avail_speech:
+                tempo = clamp(seg.speech_dur / avail_speech, 1.0, 1.32)
+                seg.samples = _time_stretch_ffmpeg(seg.samples, tempo)
+                seg.speech_dur = len(seg.samples) / SR
+                seg.words = [WordTiming(w.text, w.start / tempo, w.end / tempo) for w in seg.words]
+            seg.post_pad = max(0.04, td - seg.pre_pad - seg.speech_dur)
+
     # Enforce per-scene minimum durations where specified (e.g. iron_cage_cctv_breach >= 7.2s)
     for seg, sc in zip(segments, manifest["scenes"]):
         min_d = float(sc.get("min_dur", 0.0))
@@ -518,23 +584,24 @@ def calibrate_timeline(segments: List[SegmentAudio], manifest: Dict[str, Any]) -
         return sum(s.pre_pad + s.speech_dur + s.post_pad for s in segments) + final_black
 
     total = calc_total()
-    # Adjust story-scene pads smoothly if outside [tmin + 0.4, tmax - 0.4] while preserving exact intro choreography
-    adjustable = [(s, sc) for s, sc in zip(segments, manifest["scenes"]) if sc["type"] != "iron_cage_cctv_breach"]
+    # Adjust story-scene pads smoothly if outside [tmin + 0.25, tmax - 0.25] while preserving exact intro choreography
+    intro_types = ("iron_cage_cctv_breach", "fast_cage_breach")
+    adjustable = [(s, sc) for s, sc in zip(segments, manifest["scenes"]) if sc["type"] not in intro_types]
     if not adjustable:
         adjustable = list(zip(segments, manifest["scenes"]))
 
-    if total < tmin + 0.4:
+    margin = 0.20 if has_target_durs else 0.40
+    if total < tmin + margin:
         deficit = target_ideal - total
         add_each = deficit / len(adjustable)
         for s, _ in adjustable:
             s.post_pad += add_each
         total = calc_total()
-    elif total > tmax - 0.35:
+    elif total > tmax - (0.20 if has_target_durs else 0.35):
         excess = total - target_ideal
-        # First trim post_pads down to safe floor (keeping intro >= 7.2s and stinger >= 0.75s)
         trimmable = []
         for s, sc in adjustable:
-            floor = 0.75 if sc["type"] == "window_stinger" else 0.14
+            floor = 0.75 if sc["type"] == "window_stinger" else 0.10
             avail = max(0.0, s.post_pad - floor)
             trimmable.append((s, avail))
         avail_sum = sum(a for _, a in trimmable)
@@ -543,13 +610,12 @@ def calibrate_timeline(segments: List[SegmentAudio], manifest: Dict[str, Any]) -
             for s, a in trimmable:
                 s.post_pad -= a * take_ratio
         total = calc_total()
-        # If still slightly over tmax - 0.3, apply a gentle uniform ffmpeg atempo on story speech clips (max 1.14x)
-        if total > tmax - 0.3:
+        if total > tmax - 0.20:
             story_segs = [s for s, _ in adjustable]
             speech_sum = sum(s.speech_dur for s in story_segs)
             other_sum = total - speech_sum
             desired_speech = max(35.0, target_ideal - other_sum)
-            tempo = clamp(speech_sum / desired_speech, 1.0, 1.14)
+            tempo = clamp(speech_sum / desired_speech, 1.0, 1.18)
             for s in story_segs:
                 s.samples = _time_stretch_ffmpeg(s.samples, tempo)
                 s.speech_dur = len(s.samples) / SR
@@ -628,7 +694,7 @@ def build_captions(segments: List[SegmentAudio], manifest: Dict[str, Any]) -> Li
             # First check if a multi-word highlight starts at i
             matched_len = 0
             matched_red = False
-            for k in (3, 2):
+            for k in (4, 3, 2):
                 if i + k <= n:
                     cand = _normalize_phrase(" ".join(words[j].text for j in range(i, i + k)))
                     if cand in multi_highlights:
@@ -655,7 +721,7 @@ def build_captions(segments: List[SegmentAudio], manifest: Dict[str, Any]) -> Li
                         if nxt_norm in single_highlights:
                             break
                         stop_multi = False
-                        for mk in (3, 2):
+                        for mk in (4, 3, 2):
                             if i + k + mk <= n:
                                 mc = _normalize_phrase(" ".join(words[j].text for j in range(i + k, i + k + mk)))
                                 if mc in multi_highlights:
@@ -948,7 +1014,7 @@ def _synth_human_whistle(echo: bool = False) -> np.ndarray:
 def _synth_monster_growl(dur: float = 3.2) -> np.ndarray:
     t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
     rng = np.random.default_rng(133)
-    env = np.sin(np.pi * np.clip(t / dur, 0, 1)) ** 1.1
+    env = np.maximum(0.0, np.sin(np.pi * np.clip(t / dur, 0, 1))) ** 1.1
     # Raspy icy breath + low guttural sub-growl
     f0 = 58.0 + 12.0 * np.sin(2 * np.pi * 1.4 * t) - 14.0 * (t / dur)
     ph = 2 * np.pi * np.cumsum(f0) / SR
@@ -1036,6 +1102,215 @@ def _synth_final_stinger_and_crack(dur: float = 2.6) -> np.ndarray:
     return (sig * fade).astype(np.float32)
 
 
+def _synth_fast_gate_rattle(dur: float = 0.55) -> np.ndarray:
+    """Violent metallic rattling/shaking iron cage bars right from t=0.00s."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(512)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    out = np.zeros_like(t)
+    for rt in (0.04, 0.16, 0.28, 0.40, 0.48):
+        tr = np.maximum(0.0, t - rt)
+        m = (t >= rt).astype(np.float32)
+        env = np.exp(-tr * 30.0) * m
+        clang = (
+            np.sin(2 * np.pi * 290.0 * tr) * 0.55
+            + np.sin(2 * np.pi * 740.0 * tr) * 0.40
+            + np.sin(2 * np.pi * 1680.0 * tr) * 0.25
+            + _bandpass(raw, 800, 4200) * 0.45
+        ) * env
+        out += clang * (0.65 + 0.35 * (rt / dur))
+    return np.tanh(out * 1.15).astype(np.float32)
+
+
+def _synth_fast_gate_breach(dur: float = 1.05) -> np.ndarray:
+    """Explosive fast iron gate slam outward + metallic rail scrape + urgent containment alarm."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(613)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    # Violent steel slam clang at 0.0s
+    clang = (
+        np.sin(2 * np.pi * (84.0 + 95.0 * np.exp(-t * 28.0)) * t) * 0.95
+        + np.sin(2 * np.pi * 268.0 * t) * 0.50
+        + np.sin(2 * np.pi * 685.0 * t) * 0.32
+        + np.sin(2 * np.pi * 1520.0 * t) * 0.20
+    ) * np.exp(-t * 9.5)
+    # Rapid steel-on-steel rail slide scrape (0.02..0.72s)
+    scrape_env = np.clip((t - 0.01) / 0.05, 0, 1) * np.clip((0.76 - t) / 0.18, 0, 1)
+    scrape = (_bandpass(raw, 520, 2600) * 0.48 + _bandpass(raw, 2600, 5600) * 0.25) * scrape_env
+    # Urgent industrial breach klaxon burst (0.06..0.68s)
+    tk = np.maximum(0.0, t - 0.06)
+    km = ((t >= 0.06) & (t < 0.68)).astype(np.float32)
+    fk = 185.0 - 48.0 * np.clip(tk / 0.62, 0, 1)
+    pk = 2 * np.pi * np.cumsum(fk) / SR
+    klaxon = _lowpass(np.tanh((np.sin(pk) + 0.55 * np.sin(2 * pk) + 0.30 * np.sin(3 * pk)) * 1.65), 560.0) * np.clip(tk / 0.04, 0, 1) * np.clip((0.68 - t) / 0.12, 0, 1) * km * 0.38
+    # Heavy steel rail end-stop thud at 0.72s
+    ts = np.maximum(0.0, t - 0.72)
+    sm = (t >= 0.72).astype(np.float32)
+    stop_thud = (np.sin(2 * np.pi * 64.0 * ts) * 0.80 + np.sin(2 * np.pi * 340.0 * ts) * 0.28) * np.exp(-ts * 14.0) * sm
+    return np.tanh((clang * 0.92 + scrape * 0.70 + klaxon + stop_thud * 0.75) * 1.15).astype(np.float32)
+
+
+def _synth_fence_scratch(dur: float = 1.4) -> np.ndarray:
+    """Dry eerie claw-on-wooden-fence scraping bursts."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(714)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    wood_rasp = _bandpass(raw, 480, 2400) * 0.65 + _bandpass(raw, 2400, 5200) * 0.35
+    env = np.zeros_like(t)
+    for st, d_len in ((0.08, 0.38), (0.62, 0.45), (1.12, 0.22)):
+        m = ((t >= st) & (t < st + d_len)).astype(np.float32)
+        u = np.clip((t - st) / d_len, 0, 1)
+        env += np.sin(np.pi * u) * (0.65 + 0.35 * np.sin(2 * np.pi * 22.0 * t)) * m
+    return (wood_rasp * env * 0.85).astype(np.float32)
+
+
+def _synth_dog_whimper(dur: float = 1.85) -> np.ndarray:
+    """Distressed low canine whimper/whine (two soft nasal descending sighs)."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(815)
+    out = np.zeros_like(t)
+    for st, d_len, f_hi, f_lo in ((0.06, 0.68, 690.0, 445.0), (0.94, 0.78, 620.0, 375.0)):
+        u = np.clip((t - st) / d_len, 0.0, 1.0)
+        m = ((t >= st) & (t < st + d_len)).astype(np.float32)
+        freq = f_hi + (f_lo - f_hi) * (u ** 0.85) + 18.0 * np.sin(2 * np.pi * 6.8 * t)
+        ph = 2 * np.pi * np.cumsum(freq) / SR
+        env = (np.maximum(0.0, np.sin(np.pi * u)) ** 1.3) * m
+        tone = (
+            np.sin(ph) * 0.68
+            + np.sin(2 * ph) * 0.22
+            + np.sin(3 * ph) * 0.08
+        )
+        breath = _bandpass(rng.standard_normal(len(t)).astype(np.float32), 550, 1800) * 0.08
+        out += _bandpass((tone + breath) * env, 280, 2100)
+    return (out * 0.80).astype(np.float32)
+
+
+def _synth_horror_sting(dur: float = 1.8) -> np.ndarray:
+    """Chilling sudden reveal bass drop + eerie dissonant metallic shriek sting."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(916)
+    sub_f = 34.0 + 72.0 * np.exp(-t * 5.2)
+    sub = np.sin(2 * np.pi * np.cumsum(sub_f) / SR) * np.exp(-t * 1.65)
+    # Eerie minor-second screech cluster
+    screech = (
+        np.sin(2 * np.pi * 587.3 * t) * 0.22
+        + np.sin(2 * np.pi * 622.3 * t) * 0.22
+        + np.sin(2 * np.pi * (1244.0 - 110.0 * t) * t) * 0.14
+    ) * np.exp(-t * 1.45) * np.clip(t / 0.025, 0, 1)
+    whoosh = _bandpass(rng.standard_normal(len(t)).astype(np.float32), 900, 3800) * np.exp(-t * 3.8) * 0.28
+    return np.tanh((sub * 1.05 + screech * 0.72 + whoosh) * 1.15).astype(np.float32)
+
+
+def _synth_glass_scratch(dur: float = 1.55) -> np.ndarray:
+    """Gentle eerie claw scratching softly against a glass front door pane."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(1017)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    glass_hi = _bandpass(raw, 2200, 6800) * 0.65 + np.sin(2 * np.pi * 3450 * t) * 0.08
+    tap_lo = _bandpass(raw, 420, 1200) * 0.35
+    env = np.zeros_like(t)
+    for st, d_len in ((0.06, 0.24), (0.42, 0.28), (0.98, 0.34)):
+        u = np.clip((t - st) / d_len, 0, 1)
+        m = ((t >= st) & (t < st + d_len)).astype(np.float32)
+        env += (np.maximum(0.0, np.sin(np.pi * u)) ** 1.1) * (0.7 + 0.3 * np.sin(2 * np.pi * 34 * t)) * m
+    return ((glass_hi + tap_lo) * env * 0.78).astype(np.float32)
+
+
+def _synth_dissonant_violin_riser(dur: float = 4.4) -> np.ndarray:
+    """Rising uncanny bowed-string dissonant horror tension drone."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    u = t / max(0.01, dur)
+    env = np.clip(u / 0.22, 0, 1) * (0.35 + 0.65 * (u ** 1.5)) * np.clip((dur - t) / 0.14, 0, 1)
+    # Three slowly detuning bowed string harmonics creating sickening microtonal tension
+    f1 = 220.0 + 38.0 * (u ** 1.4) + 2.5 * np.sin(2 * np.pi * 5.3 * t)
+    f2 = 233.0 + 52.0 * (u ** 1.6) + 3.0 * np.sin(2 * np.pi * 4.7 * t)
+    f3 = 466.0 + 145.0 * (u ** 1.8)
+    p1 = 2 * np.pi * np.cumsum(f1) / SR
+    p2 = 2 * np.pi * np.cumsum(f2) / SR
+    p3 = 2 * np.pi * np.cumsum(f3) / SR
+    bow = (
+        np.tanh(2.2 * np.sin(p1)) * 0.34
+        + np.tanh(2.2 * np.sin(p2)) * 0.34
+        + np.tanh(1.8 * np.sin(p3)) * 0.22
+    )
+    return (_bandpass(bow, 180, 2600) * env * 0.65).astype(np.float32)
+
+
+def _synth_wet_bone_crack(dur: float = 2.0) -> np.ndarray:
+    """Visceral snapping wet bone-crack & joint-popping transformation SFX."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(1118)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    out = np.zeros_like(t)
+    # Series of sickening dry-snap + wet squelch pops
+    for ct, amp, f_snap in ((0.06, 1.0, 1850.0), (0.28, 0.72, 2350.0), (0.64, 0.92, 1620.0), (1.08, 0.85, 2100.0), (1.46, 0.65, 1950.0)):
+        tc = np.maximum(0.0, t - ct)
+        m = (t >= ct).astype(np.float32)
+        # Sharp woody bone snap transient
+        snap = (_bandpass(raw, 950, 4600) * 0.85 + np.sin(2 * np.pi * f_snap * tc) * 0.30) * np.exp(-tc * 68.0) * m
+        # Low visceral cartilage crunch + wet squelch
+        crunch = _bandpass(raw, 180, 920) * np.exp(-tc * 22.0) * (0.65 + 0.35 * np.sin(2 * np.pi * 45 * tc)) * m
+        thump = np.sin(2 * np.pi * (95.0 + 40.0 * np.exp(-tc * 40.0)) * tc) * np.exp(-tc * 28.0) * m * 0.55
+        out += (snap + crunch * 0.70 + thump) * amp
+    return np.tanh(out * 1.25).astype(np.float32)
+
+
+def _synth_brass_doorknob_rattle(dur: float = 2.1) -> np.ndarray:
+    """Metallic brass doorknob gripping, rattling, and slowly twisting/clicking open."""
+    t = np.linspace(0, dur, int(dur * SR), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(1219)
+    raw = rng.standard_normal(len(t)).astype(np.float32)
+    out = np.zeros_like(t)
+    # Quick brass knob jiggle taps + slow spring-latch twist click at end
+    events = [
+        (0.10, 0.65, 1480.0, 38.0),
+        (0.28, 0.80, 1620.0, 34.0),
+        (0.50, 0.90, 1410.0, 30.0),
+        (0.72, 0.70, 1720.0, 36.0),
+        (1.18, 0.95, 1260.0, 22.0),  # ominous slow turn click
+        (1.42, 1.00, 2180.0, 42.0),  # latch bolt snap!
+    ]
+    for et, amp, f0, dec in events:
+        te = np.maximum(0.0, t - et)
+        m = (t >= et).astype(np.float32)
+        brass = (
+            np.sin(2 * np.pi * f0 * te) * 0.45
+            + np.sin(2 * np.pi * (f0 * 1.62) * te) * 0.32
+            + np.sin(2 * np.pi * (f0 * 2.45) * te) * 0.18
+            + np.sin(2 * np.pi * 240.0 * te) * 0.35
+            + _bandpass(raw, 1200, 5200) * 0.42
+        ) * np.exp(-te * dec) * m
+        out += brass * amp
+    # Subtle metallic spring creak during slow turn (1.00..1.42s)
+    creak_m = ((t >= 1.00) & (t < 1.44)).astype(np.float32)
+    creak = _bandpass(raw, 900, 3200) * (0.5 + 0.5 * np.sin(2 * np.pi * 28.0 * t)) * creak_m * 0.25
+    return np.tanh((out + creak) * 1.15).astype(np.float32)
+
+
+def _synth_desert_crickets(n_samples: int, cutoff_sec: Optional[float] = None) -> np.ndarray:
+    """Subtle realistic Arizona night crickets that cut to dead silence at cutoff_sec."""
+    t = np.linspace(0, n_samples / SR, n_samples, endpoint=False, dtype=np.float32)
+    # Classic rhythmic cricket chirp carrier (~4.25 kHz) pulsing in 3-pulse bursts every ~0.85s
+    cycle = np.mod(t, 0.88)
+    burst = ((cycle < 0.09) | ((cycle >= 0.14) & (cycle < 0.23)) | ((cycle >= 0.28) & (cycle < 0.37))).astype(np.float32)
+    tremolo = 0.5 + 0.5 * np.sin(2 * np.pi * 46.0 * t)
+    chirp = (np.sin(2 * np.pi * 4240.0 * t) * 0.65 + np.sin(2 * np.pi * 4310.0 * t) * 0.35) * burst * tremolo
+    env = np.ones(n_samples, dtype=np.float32)
+    # Fade in smoothly after intro (4.2s) and CUT ABRUPTLY on cutoff_sec ("The crickets stop.")
+    s_on = min(n_samples, int(4.1 * SR))
+    s_fade = min(n_samples, int(4.6 * SR))
+    env[:s_on] = 0.0
+    if s_fade > s_on:
+        env[s_on:s_fade] = np.linspace(0.0, 1.0, s_fade - s_on)
+    if cutoff_sec is not None:
+        c_idx = min(n_samples, max(0, int(cutoff_sec * SR)))
+        fade_out = min(int(0.03 * SR), c_idx)
+        if fade_out > 0:
+            env[c_idx - fade_out : c_idx] *= np.linspace(1.0, 0.0, fade_out)
+        env[c_idx:] = 0.0
+    return (chirp * env).astype(np.float32)
+
+
 def build_mixed_audio_wav(
     segments: List[SegmentAudio],
     manifest: Dict[str, Any],
@@ -1047,29 +1322,36 @@ def build_mixed_audio_wav(
     mix = np.zeros((n_samples, 2), dtype=np.float32)
     final_black = float(manifest.get("final_black_sec", 0.40))
     cutoff_idx = max(0, int(round((total_dur - final_black) * SR)))
+    ambient_mode = str(manifest.get("ambient_mode", "winter_woods")).lower()
 
-    # 1. Continuous dark horror ambient drone + cold winter wind (-22dB under voice)
+    # 1. Continuous dark horror ambient drone + cold winter / dry desert night wind
     t = np.linspace(0, total_dur, n_samples, endpoint=False, dtype=np.float32)
     lfo = 0.72 + 0.28 * np.sin(2 * np.pi * 0.11 * t)
+    f_root = 41.0 if ambient_mode == "desert_night" else 43.0
     drone_l = (
-        np.sin(2 * np.pi * 43.0 * t) * 0.55
-        + np.sin(2 * np.pi * 64.5 * t) * 0.30
-        + np.sin(2 * np.pi * 97.0 * t + 0.4) * 0.15
+        np.sin(2 * np.pi * f_root * t) * 0.55
+        + np.sin(2 * np.pi * (f_root * 1.5) * t) * 0.30
+        + np.sin(2 * np.pi * (f_root * 2.25) * t + 0.4) * 0.15
     ) * lfo
     drone_r = (
-        np.sin(2 * np.pi * 43.3 * t + 0.8) * 0.55
-        + np.sin(2 * np.pi * 64.2 * t) * 0.30
-        + np.sin(2 * np.pi * 96.6 * t) * 0.15
+        np.sin(2 * np.pi * (f_root + 0.35) * t + 0.8) * 0.55
+        + np.sin(2 * np.pi * (f_root * 1.5 - 0.3) * t) * 0.30
+        + np.sin(2 * np.pi * (f_root * 2.25 - 0.4) * t) * 0.15
     ) * lfo
 
     rng = np.random.default_rng(17)
     wind_raw = rng.standard_normal(n_samples).astype(np.float32)
-    wind_l = _bandpass(wind_raw, 190.0, 950.0) * (0.55 + 0.45 * np.sin(2 * np.pi * 0.19 * t))
-    wind_r = _bandpass(np.roll(wind_raw, 900), 210.0, 1020.0) * (0.55 + 0.45 * np.cos(2 * np.pi * 0.17 * t))
+    if ambient_mode == "desert_night":
+        wind_l = _bandpass(wind_raw, 280.0, 1380.0) * (0.50 + 0.50 * np.sin(2 * np.pi * 0.16 * t))
+        wind_r = _bandpass(np.roll(wind_raw, 1100), 310.0, 1460.0) * (0.50 + 0.50 * np.cos(2 * np.pi * 0.14 * t))
+    else:
+        wind_l = _bandpass(wind_raw, 190.0, 950.0) * (0.55 + 0.45 * np.sin(2 * np.pi * 0.19 * t))
+        wind_r = _bandpass(np.roll(wind_raw, 900), 210.0, 1020.0) * (0.55 + 0.45 * np.cos(2 * np.pi * 0.17 * t))
 
-    # Build wind envelope: wind dies during Scene 4 ("The wind dies. Dead silence.")
+    # Build wind envelope: wind dips during dead-silence moments
     wind_env = np.ones(n_samples, dtype=np.float32)
     seg_by_type = {sc["type"]: seg for sc, seg in zip(manifest["scenes"], segments)}
+    seg_by_id = {sc["id"]: seg for sc, seg in zip(manifest["scenes"], segments)}
     if "woods_eyes" in seg_by_type:
         s4 = seg_by_type["woods_eyes"]
         d0 = int((s4.scene_start + 0.4) * SR)
@@ -1083,6 +1365,20 @@ def build_mixed_audio_wav(
                 wind_env[d2:d3] = np.linspace(0.05, 0.55, d3 - d2)
                 wind_env[d3:] = 0.55
 
+    # Honor manifest-declared wind silence zones (e.g. Ep02 "Ten seconds of dead silence.")
+    for sc, seg in zip(manifest["scenes"], segments):
+        if sc.get("silence_wind"):
+            d0 = max(0, int((seg.scene_start + 0.10) * SR))
+            d1 = min(n_samples, int((seg.scene_start + 0.45) * SR))
+            d2 = min(n_samples, int((seg.scene_start + seg.scene_dur - 0.25) * SR))
+            d3 = min(n_samples, int((seg.scene_start + seg.scene_dur + 0.35) * SR))
+            if d1 > d0:
+                wind_env[d0:d1] = np.linspace(1.0, 0.08, d1 - d0)
+            if d2 > d1:
+                wind_env[d1:d2] = 0.08
+            if d3 > d2:
+                wind_env[d2:d3] = np.linspace(0.08, 0.65, d3 - d2)
+
     # Silence everything cleanly during the final black cut
     bed_fade = np.ones(n_samples, dtype=np.float32)
     if cutoff_idx < n_samples:
@@ -1090,29 +1386,94 @@ def build_mixed_audio_wav(
         bed_fade[cutoff_idx - fade_len : cutoff_idx] = np.linspace(1.0, 0.0, fade_len)
         bed_fade[cutoff_idx:] = 0.0
 
-    mix[:, 0] += (drone_l * 0.068 + wind_l * 0.075 * wind_env) * bed_fade
-    mix[:, 1] += (drone_r * 0.068 + wind_r * 0.075 * wind_env) * bed_fade
+    mix[:, 0] += (drone_l * 0.068 + wind_l * 0.072 * wind_env) * bed_fade
+    mix[:, 1] += (drone_r * 0.068 + wind_r * 0.072 * wind_env) * bed_fade
+
+    # Subtle Arizona desert crickets that cut abruptly on cricket_cutoff_scene ("The crickets stop.")
+    if ambient_mode == "desert_night":
+        cutoff_scene_id = manifest.get("crickets_cutoff_scene")
+        c_sec = None
+        if cutoff_scene_id and cutoff_scene_id in seg_by_id:
+            c_sec = seg_by_id[cutoff_scene_id].scene_start + 0.45
+        crickets = _synth_desert_crickets(n_samples, cutoff_sec=c_sec) * bed_fade
+        mix[:, 0] += crickets * 0.022
+        mix[:, 1] += np.roll(crickets, 240) * 0.020
 
     # 2. Scene-timed horror SFX
-    # 2a. Signature Iron-Cage CCTV Breach Intro SFX (0.0-7.2s)
+    # 2a. Signature Iron-Cage CCTV Breach Intro SFX (0.0-7.2s) [Ep01 backward compat]
     if "iron_cage_cctv_breach" in seg_by_type:
         s0 = seg_by_type["iron_cage_cctv_breach"]
         t0_s = s0.scene_start
         intro_cfg = manifest.get("intro", {})
         phase_a_end = float(intro_cfg.get("phase_a_end", 2.8))
         phase_b_end = float(intro_cfg.get("phase_b_end", 4.4))
-        # Combination dial rotating clicks: 0-8 -> 0-4 -> 0-1 (final heavy CLACK)
         for ck_t in (0.18, 0.36, 0.56, 0.98, 1.18, 1.38, 1.82, 2.00):
             _mix_into(mix, _synth_dial_click(heavy=False), t0_s + ck_t, gain=0.30)
         _mix_into(mix, _synth_dial_click(heavy=True), t0_s + 2.18, gain=0.44)
-        # Steel horizontal bolt snaps open + UNLOCKED tactical double-beep
         _mix_into(mix, _synth_bolt_snap(), t0_s + 2.34, gain=0.44)
-        # Phase B (2.8s): Heavy iron gates scrape & clang open + low ominous alarm klaxon
         _mix_into(mix, _synth_iron_gates_open(1.65), t0_s + phase_a_end, gain=0.46)
-        # BREACH CONFIRMED stamp impact punch at 2.96s
         _mix_into(mix, _synth_stamp_thud(), t0_s + phase_a_end + 0.16, gain=0.48)
-        # Phase C (4.4s): Deep cinematic sub-drop on GLOOMCAGE / WENDIGO Title Card reveal
         _mix_into(mix, _synth_sub_drop(2.0), t0_s + phase_b_end, gain=0.52)
+
+    # 2b. High-Retention 1.5s Fast Cage Breach Intro SFX (Ep02+)
+    if "fast_cage_breach" in seg_by_type:
+        s0 = seg_by_type["fast_cage_breach"]
+        t0_s = s0.scene_start
+        intro_cfg = manifest.get("intro", {})
+        slam_start = float(intro_cfg.get("slam_start", 0.55))
+        title_start = float(intro_cfg.get("phase_breach_end", 1.50))
+        # Rattling iron gates immediately from 0.00s
+        _mix_into(mix, _synth_fast_gate_rattle(slam_start + 0.05), t0_s, gain=0.34)
+        # Violent gate slam open + alarm at 0.55s
+        _mix_into(mix, _synth_fast_gate_breach(0.95), t0_s + slam_start, gain=0.44)
+        # Heavy CAGE #02 BREACHED stamp punch at 0.65s
+        _mix_into(mix, _synth_stamp_thud(), t0_s + slam_start + 0.10, gain=0.48)
+        # Crushing sub-bass drop into Title Card at 1.30s..1.50s
+        _mix_into(mix, _synth_sub_drop(1.65), t0_s + max(1.25, title_start - 0.20), gain=0.52)
+
+    # 2c. Manifest-driven per-scene SFX cues (used by dynamic_cut rapid-cut episodes like Ep02+)
+    for sc, seg in zip(manifest["scenes"], segments):
+        for cue in sc.get("sfx", []):
+            ctype = str(cue.get("type", "")).lower()
+            at_sec = seg.scene_start + float(cue.get("at", 0.0))
+            gain = float(cue.get("gain", 0.42))
+            pan = float(cue.get("pan", 0.0))
+            dur_c = float(cue.get("dur", 1.5))
+            if ctype == "fence_scratch":
+                _mix_into(mix, _synth_fence_scratch(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "dog_whimper":
+                _mix_into(mix, _synth_dog_whimper(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "horror_sting":
+                _mix_into(mix, _synth_horror_sting(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "monster_growl":
+                _mix_into(mix, _synth_monster_growl(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "door_slam":
+                _mix_into(mix, _synth_door_slam(), at_sec, gain=gain, pan=pan)
+            elif ctype == "deadbolt_clack":
+                _mix_into(mix, _synth_deadbolt_clack(), at_sec, gain=gain, pan=pan)
+            elif ctype == "glass_scratch":
+                _mix_into(mix, _synth_glass_scratch(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "violin_riser":
+                _mix_into(mix, _synth_dissonant_violin_riser(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "wet_bone_crack":
+                _mix_into(mix, _synth_wet_bone_crack(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "doorknob_rattle":
+                _mix_into(mix, _synth_brass_doorknob_rattle(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "sub_drop":
+                _mix_into(mix, _synth_sub_drop(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "final_stinger":
+                _mix_into(mix, _synth_final_stinger_and_crack(dur_c), at_sec, gain=gain, pan=pan)
+            elif ctype == "heartbeat_run":
+                hb_end = seg.scene_start + float(cue.get("end", seg.scene_dur - 0.15))
+                hb_t = at_sec
+                step0 = float(cue.get("interval", 0.85))
+                accel = float(cue.get("accel", 0.05))
+                idx_b = 0
+                while hb_t < hb_end:
+                    strength = clamp(gain + 0.05 * idx_b, gain, min(0.72, gain + 0.30))
+                    _mix_into(mix, _synth_heartbeat(strength), hb_t, gain=1.0)
+                    hb_t += max(0.46, step0 - accel * idx_b)
+                    idx_b += 1
 
     if "title_card" in seg_by_type:
         s1 = seg_by_type["title_card"]
@@ -1182,6 +1543,8 @@ def build_mixed_audio_wav(
     if peak_all > 0.92:
         mix = np.tanh(mix * (0.95 / peak_all) * 1.08) * 0.92
 
+    # Safety guard against any non-finite float samples before PCM export
+    mix = np.nan_to_num(mix, nan=0.0, posinf=0.92, neginf=-0.92)
     pcm = np.clip(mix * 32767.0, -32768, 32767).astype(np.int16)
     with wave.open(out_wav_path, "wb") as w:
         w.setnchannels(2)
@@ -2227,21 +2590,22 @@ class IronCageBreachIntro:
         d.text((tx, y0 + 93), line3, font=font_threat, fill=(255, 52, 58, 255))
         return ov
 
-    def _build_breach_stamp(self) -> Image.Image:
-        """Tilted distressed crimson BREACH CONFIRMED rubber stamp."""
-        cw, ch = 560, 150
+    def _build_breach_stamp(self, stamp_text: str = "BREACH CONFIRMED") -> Image.Image:
+        """Tilted distressed crimson rubber stamp (e.g. BREACH CONFIRMED or CAGE #02 BREACHED)."""
+        cw, ch = 580, 150
         raw = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
         d = ImageDraw.Draw(raw)
 
         # Dark semi-transparent backing wash inside stamp for instant legibility over artwork
-        d.rounded_rectangle([14, 14, cw - 14, ch - 14], radius=10, fill=(18, 4, 6, 178))
+        d.rounded_rectangle([14, 14, cw - 14, ch - 14], radius=10, fill=(18, 4, 6, 188))
         # Double bold distressed crimson stamp borders
         d.rounded_rectangle([12, 12, cw - 12, ch - 12], radius=10, outline=(245, 28, 38, 250), width=8)
         d.rounded_rectangle([26, 26, cw - 26, ch - 26], radius=6, outline=(245, 28, 38, 215), width=3)
 
-        font_st = load_font(52, "impact")
-        txt = "BREACH CONFIRMED"
-        draw_tracked_text(d, cw // 2, 43, txt, font_st, (255, 36, 46, 255), tracking=5, stroke_width=3, stroke_fill=(24, 4, 6, 230))
+        txt = stamp_text.upper().strip()
+        fsize = 50 if len(txt) <= 17 else 44
+        font_st = load_font(fsize, "impact")
+        draw_tracked_text(d, cw // 2, 44 if fsize == 50 else 47, txt, font_st, (255, 36, 46, 255), tracking=4, stroke_width=3, stroke_fill=(24, 4, 6, 235))
 
         # Apply subtle deterministic worn rubber-stamp distressing speckles (never compromises readability!)
         arr = np.array(raw)
@@ -2539,6 +2903,416 @@ class IronCageBreachIntro:
         return frame
 
 
+class FastCageBreachIntro(IronCageBreachIntro):
+    """
+    High-Retention 1.5s 'Fast Cage Breach' Intro + Snappy Title Card (Ep02+):
+      0.00-1.50s (Instant Scroll-Stopper):
+        - Frame 0 IMMEDIATELY reveals the monster bursting through broken bars behind semi-open
+          rattling outer steel gates + blinking REC CCTV HUD + CAGE dossier!
+        - At 0.55-1.30s, the outer iron gate frame slams violently outward with flying sparks,
+          crimson alarm pulse, and slams the distressed red stamp (e.g. CAGE #02 BREACHED)!
+      1.50-4.30s (Ultra-Snappy Title Card):
+        - Explosive full view of monster art framed by parted steel gate edges + glowing crimson
+          GLOOMCAGE header + CAGE badge + bold Entity Name & Rule Subtitle (zero caption collision!).
+    """
+
+    def __init__(
+        self,
+        manifest: Dict[str, Any],
+        title_art: Image.Image,
+        title_overlay: Image.Image,
+        w: int,
+        h: int,
+    ):
+        self.w = w
+        self.h = h
+        self.manifest = manifest
+        self.title_art = title_art
+        self.title_overlay = title_overlay
+
+        intro_cfg = manifest.get("intro", {})
+        self.cage_num = str(manifest.get("cage_number", "02")).lstrip("#")
+        self.location_tag = str(manifest.get("location_tag", "ARIZONA DESERT")).upper()
+        self.coordinates = str(manifest.get("coordinates", "36.1°N · ARIZONA")).upper()
+        self.threat_level = str(manifest.get("threat_level", "EXTREME")).upper()
+        self.channel = str(manifest.get("channel", "GLOOMCAGE")).upper()
+
+        self.slam_start = float(intro_cfg.get("slam_start", 0.55))
+        self.slam_end = float(intro_cfg.get("slam_end", 1.30))
+        self.phase_breach_end = float(intro_cfg.get("phase_breach_end", 1.50))
+        # Expose phase_a_end / phase_b_end aliases for shared HUD helpers
+        self.phase_a_end = 0.0
+        self.phase_b_end = self.phase_breach_end
+
+        t_str = str(intro_cfg.get("cctv_start_time", "03:14:00"))
+        parts = [int(p) for p in t_str.split(":") if p.isdigit()]
+        self.base_sec = (parts[0] * 3600 + parts[1] * 60 + parts[2]) if len(parts) == 3 else (3 * 3600 + 14 * 60)
+        self.cctv_ampm = str(intro_cfg.get("cctv_ampm", "AM")).upper()
+
+        # Precompute heavy sliding iron cage gates + parted framing overlay
+        self.left_gate, self.right_gate = _build_iron_cage_gate_halves(w, h)
+        self.max_gate_offset = (w // 2) - 72
+        self.semi_open_offset = int(intro_cfg.get("semi_open_offset", 172))
+        self.title_parted_gates = self._build_parted_gates_frame()
+
+        # Precompute CCTV scanlines + 4-corner brackets + top-right dossier + distressed CAGE #XX BREACHED stamp
+        self.scanlines_and_brackets = self._build_scanlines_and_brackets()
+        self.hud_dossier = self._build_hud_dossier()
+        stamp_text = str(intro_cfg.get("stamp_text", f"CAGE #{self.cage_num} BREACHED"))
+        self.breach_stamp = self._build_breach_stamp(stamp_text=stamp_text)
+
+        self.vignette_cell = make_vignette_mask(w, h, strength=0.60, power=2.0)
+        self.vignette_crimson = make_vignette_mask(w, h, strength=0.76, power=1.45, color=(235, 16, 24))
+
+        self.font_rec = load_font(34, "mono")
+        self.font_cam = load_font(26, "mono")
+
+    def render(self, local_t: float, scene_dur: float) -> Image.Image:
+        # ---------------------------------------------------------------
+        # PHASE 1 (0.00 - 1.50s): Instant Monster Reveal + Fast Gate Breach
+        # ---------------------------------------------------------------
+        if local_t < self.phase_breach_end:
+            u = clamp(local_t / max(0.01, self.phase_breach_end), 0.0, 1.0)
+            if local_t < self.slam_start:
+                # Semi-open rattling gates with violent cage tremor right from Frame 0!
+                ru = local_t / max(0.01, self.slam_start)
+                zoom = lerp(1.06, 1.13, ru)
+                rattle_x = math.sin(local_t * 78.0) * (10.0 + 10.0 * ru)
+                rattle_y = math.cos(local_t * 64.0) * (7.0 + 7.0 * ru)
+                gate_jitter = int(round(math.sin(local_t * 92.0) * (10.0 + 9.0 * ru)))
+                offset = max(120, self.semi_open_offset + gate_jitter)
+                shx, shy = rattle_x, rattle_y
+            else:
+                # 0.55..1.30s: Outer iron gates SLAM violently outward!
+                st = local_t - self.slam_start
+                sdur = max(0.01, self.slam_end - self.slam_start)
+                sp = clamp(st / sdur, 0.0, 1.0)
+                eased = 1.0 - (1.0 - sp) ** 2.4
+                offset = int(round(lerp(self.semi_open_offset, self.max_gate_offset, eased)))
+                zoom = lerp(1.15, 1.03, smoothstep(min(1.0, st / 0.65)))
+                decay = max(0.0, 1.0 - st / 0.68)
+                shx = math.sin(st * 74.0) * 22.0 * decay
+                shy = math.cos(st * 58.0) * 16.0 * decay
+
+            frame = ken_burns_crop(
+                self.title_art,
+                self.w,
+                self.h,
+                zoom=zoom,
+                focus_x=0.50,
+                focus_y=0.45,
+                shake_x=shx,
+                shake_y=shy,
+            ).convert("RGBA")
+
+            # Brief crimson impact shockwave flash right as gates slam outward (0.55..0.78s)
+            if self.slam_start <= local_t < self.slam_start + 0.24:
+                fa = int(155 * (1.0 - (local_t - self.slam_start) / 0.24))
+                frame = Image.alpha_composite(frame, Image.new("RGBA", (self.w, self.h), (255, 20, 26, fa)))
+
+            # Composite outer rattling/slamming steel gate halves (leaving center wide open for monster!)
+            frame.alpha_composite(self.left_gate, (-offset, 0))
+            frame.alpha_composite(self.right_gate, (self.w // 2 + offset, 0))
+
+            # Flying glowing metallic sparks along rattling bars (0.15..0.55s) and rail tracks during slam (0.55..1.35s)
+            if local_t >= 0.15 and local_t < 1.38:
+                sp_a = 0.88 if local_t < self.slam_start else clamp(1.0 - (local_t - self.slam_start) / 0.82, 0.0, 1.0)
+                sparks_glow = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+                sparks_core = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+                sg = ImageDraw.Draw(sparks_glow)
+                sc = ImageDraw.Draw(sparks_core)
+                rng_s = np.random.default_rng(int(local_t * 30) + 202)
+                left_edge = self.w // 2 - offset
+                right_edge = self.w // 2 + offset
+                for edge_x in (left_edge, right_edge):
+                    for rail_y in (248, 955, 1675):
+                        sg.ellipse([edge_x - 28, rail_y - 28, edge_x + 28, rail_y + 28], fill=(255, 145, 35, int(175 * sp_a)))
+                        for _ in range(7):
+                            ang = rng_s.uniform(0, 2.0 * math.pi)
+                            dist0 = rng_s.uniform(6, 22)
+                            dist1 = dist0 + rng_s.uniform(22, 68)
+                            p0 = (edge_x + int(math.cos(ang) * dist0), rail_y + int(math.sin(ang) * dist0))
+                            p1 = (edge_x + int(math.cos(ang) * dist1), rail_y + int(math.sin(ang) * dist1))
+                            sg.line([p0, p1], fill=(255, 155, 40, int(215 * sp_a)), width=6)
+                            sc.line([p0, p1], fill=(255, 246, 200, int(245 * sp_a)), width=2)
+                frame = Image.alpha_composite(frame, fast_blur(sparks_glow, 8.0))
+                frame = Image.alpha_composite(frame, sparks_core)
+
+            # Crimson alarm pulse vignette
+            alarm = 0.24 + 0.52 * (math.sin(local_t * 14.0) ** 2)
+            frame = Image.alpha_composite(frame, scale_alpha(self.vignette_crimson, alarm))
+            frame = Image.alpha_composite(frame, self.vignette_cell)
+
+            # CCTV HUD & stamp fade smoothly out in final 0.18s before Title Card
+            hud_fade = 1.0 if local_t < self.phase_breach_end - 0.18 else clamp((self.phase_breach_end - local_t) / 0.18, 0.0, 1.0)
+            if hud_fade > 0.02:
+                frame = Image.alpha_composite(frame, scale_alpha(self.scanlines_and_brackets, hud_fade))
+                self._draw_cctv_topleft_hud(frame, local_t, alpha_scale=hud_fade)
+                frame = Image.alpha_composite(frame, scale_alpha(self.hud_dossier, hud_fade))
+
+            # Slam distressed crimson stamp: CAGE #02 BREACHED at 0.62s!
+            stamp_at = self.slam_start + 0.07
+            if local_t >= stamp_at and hud_fade > 0.02:
+                st_p = clamp((local_t - stamp_at) / 0.13, 0.0, 1.0)
+                st_scale = lerp(1.58, 1.0, smoothstep(st_p))
+                stamp = self.breach_stamp
+                if abs(st_scale - 1.0) > 0.01:
+                    stamp = stamp.resize(
+                        (max(1, int(round(stamp.width * st_scale))), max(1, int(round(stamp.height * st_scale)))),
+                        Image.Resampling.BILINEAR,
+                    )
+                if hud_fade < 0.99:
+                    stamp = scale_alpha(stamp, hud_fade)
+                # Position cleanly in upper-right clear of dossier (y=78..214) & monster face
+                sx = int(735 - stamp.width // 2)
+                sy = int(342 - stamp.height // 2)
+                frame.alpha_composite(stamp, (sx, sy))
+
+            return frame
+
+        # ---------------------------------------------------------------
+        # PHASE 2 (1.50 - 4.30s): Ultra-Snappy GLOOMCAGE Title Card
+        # ---------------------------------------------------------------
+        ct = local_t - self.phase_breach_end
+        cdur = max(0.01, scene_dur - self.phase_breach_end)
+        cu = clamp(ct / cdur, 0.0, 1.0)
+
+        zoom = lerp(1.03, 1.095, cu)
+        shake_d = max(0.0, 1.0 - ct / 0.24)
+        shx = math.sin(ct * 66.0) * 12.0 * shake_d
+        shy = math.cos(ct * 54.0) * 9.0 * shake_d
+        frame = ken_burns_crop(
+            self.title_art,
+            self.w,
+            self.h,
+            zoom=zoom,
+            focus_x=0.50,
+            focus_y=0.45,
+            shake_x=shx,
+            shake_y=shy,
+        ).convert("RGBA")
+
+        pulse = 0.06 + 0.05 * math.sin(ct * 5.0) + 0.20 * max(0.0, 1.0 - ct / 0.15)
+        frame = Image.alpha_composite(frame, Image.new("RGBA", (self.w, self.h), (245, 22, 28, int(clamp(pulse * 215, 0, 100)))))
+        frame = Image.alpha_composite(frame, self.title_parted_gates)
+
+        ov_alpha = smoothstep(ct / 0.16)
+        if ov_alpha >= 0.99:
+            frame = Image.alpha_composite(frame, self.title_overlay)
+        else:
+            frame = Image.alpha_composite(frame, scale_alpha(self.title_overlay, ov_alpha))
+        return frame
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Rapid-Cut Visual Grading & Atmospheric Horror Overlays (Ep02+)
+# ---------------------------------------------------------------------------
+
+def _generate_desert_dust(count: int, w: int, h: int, seed: int = 207) -> np.ndarray:
+    """Drifting warm moonlit Arizona desert dust & dry wind grit particles."""
+    rng = np.random.default_rng(seed)
+    data = np.zeros((count, 6), dtype=np.float32)
+    data[:, 0] = rng.uniform(0, w, count)
+    data[:, 1] = rng.uniform(0, h, count)
+    data[:, 2] = rng.uniform(42, 135, count)     # wind drifting rightward
+    data[:, 3] = rng.uniform(-22, 28, count)     # subtle vertical swirl
+    data[:, 4] = rng.uniform(1.4, 3.8, count)
+    data[:, 5] = rng.uniform(55, 145, count)
+    return data
+
+
+def _draw_desert_dust(frame: Image.Image, particles: np.ndarray, t: float, speed_scale: float = 1.0, warm: bool = True) -> None:
+    w, h = frame.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    eff_t = t * speed_scale
+    col_rgb = (232, 206, 168) if warm else (196, 214, 232)
+    for p in particles:
+        x = (p[0] + p[2] * eff_t) % w
+        y = (p[1] + p[3] * eff_t + math.sin(eff_t * 1.9 + p[0] * 0.015) * 18.0) % h
+        r = p[4]
+        a = int(p[5] * (0.65 + 0.35 * math.sin(eff_t * 2.4 + p[1] * 0.03)))
+        d.ellipse([x - r, y - r, x + r, y + r], fill=(col_rgb[0], col_rgb[1], col_rgb[2], max(0, a)))
+    frame.alpha_composite(overlay)
+
+
+def _apply_scene_grade(img: Image.Image, grade: str) -> Image.Image:
+    """Precompute stylized horror color grades on overscan scene images (runs once at init)."""
+    g = (grade or "none").lower()
+    if g == "none":
+        return img
+    arr = np.array(img.convert("RGB"), dtype=np.float32)
+    h, w, _ = arr.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    if g == "nocturnal_indigo_eyes":
+        # Re-grade red cage burst into nocturnal Arizona desert indigo-black while strictly isolating ONLY the two glowing eyes!
+        lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        dist_l = np.sqrt((xx - w * 0.520) ** 2 + (yy - h * 0.302) ** 2)
+        dist_r = np.sqrt((xx - w * 0.604) ** 2 + (yy - h * 0.310) ** 2)
+        eye_circles = (dist_l < w * 0.017) | (dist_r < w * 0.017)
+        is_eye = eye_circles & (lum > 180)
+        # Suppress ALL bright crimson background glow everywhere outside the eye sockets -> deep midnight desert indigo-slate
+        red_excess = np.maximum(0.0, arr[:, :, 0] - np.maximum(arr[:, :, 1], arr[:, :, 2]))
+        is_red_bg = (~eye_circles) & (red_excess > 26)
+        out = np.stack([
+            np.clip(arr[:, :, 0] * 0.60, 0, 255),
+            np.clip(arr[:, :, 1] * 0.76 + 4, 0, 255),
+            np.clip(arr[:, :, 2] * 1.16 + 18, 0, 255),
+        ], axis=-1)
+        out[is_red_bg, 0] = np.clip(lum[is_red_bg] * 0.14, 4, 34)
+        out[is_red_bg, 1] = np.clip(lum[is_red_bg] * 0.22 + 5, 8, 52)
+        out[is_red_bg, 2] = np.clip(lum[is_red_bg] * 0.44 + 14, 16, 102)
+        # High contrast desert moonlight crunch
+        out = np.clip((out - 46.0) * 1.24 + 38.0, 0, 255)
+        # Intensify strictly the two glowing pale-yellow predator eyes!
+        out[is_eye, 0] = 255.0
+        out[is_eye, 1] = 248.0
+        out[is_eye, 2] = 150.0
+        res = Image.fromarray(out.astype(np.uint8), "RGB").convert("RGBA")
+        eg = np.zeros((h, w, 4), dtype=np.uint8)
+        eg[is_eye, 0] = 255
+        eg[is_eye, 1] = 238
+        eg[is_eye, 2] = 115
+        eg[is_eye, 3] = 230
+        res = Image.alpha_composite(res, fast_blur(Image.fromarray(eg, "RGBA"), 14.0))
+        return res.convert("RGB")
+
+    if g == "dark_panic_door":
+        # Darkened high-contrast interior sprint/door-lock mood (pitch-black glass hides dog so Cut 11 stays a 100% surprise!)
+        out = arr * np.array([0.62, 0.60, 0.66], dtype=np.float32)[None, None, :]
+        # Crush exterior glass panes to pitch-black midnight shadow so zero dog eyes show during Cut 9
+        in_glass = (xx > w * 0.22) & (xx < w * 0.79) & (yy > h * 0.13) & (yy < h * 0.84)
+        out[in_glass] *= 0.02
+        out = np.clip((out - 10.0) * 1.16 + 4.0, 0, 255)
+        return Image.fromarray(out.astype(np.uint8), "RGB")
+
+    if g == "dim_ranch_night":
+        # Deepened midnight shadows keeping warm amber porch doorway glowing in pitch darkness
+        warmth = np.clip((arr[:, :, 0] - arr[:, :, 2] - 25.0) / 90.0, 0.0, 1.0)[:, :, None]
+        dark = arr * np.array([0.48, 0.56, 0.74], dtype=np.float32)[None, None, :] - 10.0
+        lit = arr * np.array([1.14, 0.96, 0.78], dtype=np.float32)[None, None, :]
+        out = np.clip(dark * (1.0 - warmth * 0.78) + lit * (warmth * 0.78), 0, 255)
+        return Image.fromarray(out.astype(np.uint8), "RGB")
+
+    return img
+
+
+def _ease_val(u: float, mode: str) -> float:
+    u = clamp(u, 0.0, 1.0)
+    if mode == "smoothstep":
+        return smoothstep(u)
+    if mode == "ease_out":
+        return 1.0 - (1.0 - u) ** 2.3
+    if mode == "ease_in":
+        return u ** 2.0
+    if mode == "whip_in":
+        # Fast aggressive whip snap in first 32% of cut, then tense creeping drift
+        if u < 0.32:
+            return 0.78 * (1.0 - (1.0 - u / 0.32) ** 2.8)
+        return 0.78 + 0.22 * ((u - 0.32) / 0.68)
+    return u
+
+
+def _project_art_point(
+    ax: float,
+    ay: float,
+    norm_box: Tuple[float, float, float, float],
+    out_w: int,
+    out_h: int,
+) -> Tuple[float, float]:
+    nx0, ny0, ncw, nch = norm_box
+    sx = ((ax - nx0) / max(1e-5, ncw)) * out_w
+    sy = ((ay - ny0) / max(1e-5, nch)) * out_h
+    return sx, sy
+
+
+def _draw_tracked_eye_glow(
+    frame: Image.Image,
+    eye_points: List[Tuple[float, float]],
+    norm_box: Tuple[float, float, float, float],
+    t: float,
+    color: Tuple[int, int, int] = (255, 242, 130),
+    radius: float = 28.0,
+    intensity: float = 0.85,
+) -> Image.Image:
+    w, h = frame.size
+    zoom_scale = 1.0 / max(0.25, norm_box[2])
+    pulse = 0.82 + 0.18 * math.sin(t * 7.5)
+    halo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(halo)
+    core = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(core)
+    r_h = radius * zoom_scale * (0.9 + 0.12 * pulse)
+    r_c = max(4.0, r_h * 0.28)
+    any_visible = False
+    for ax, ay in eye_points:
+        sx, sy = _project_art_point(ax, ay, norm_box, w, h)
+        if -r_h <= sx <= w + r_h and -r_h <= sy <= h + r_h:
+            any_visible = True
+            hd.ellipse([sx - r_h, sy - r_h, sx + r_h, sy + r_h], fill=(color[0], color[1], color[2], int(clamp(165 * intensity * pulse, 0, 235))))
+            cd.ellipse([sx - r_c, sy - r_c, sx + r_c, sy + r_c], fill=(255, 255, 230, int(clamp(205 * intensity * pulse, 0, 245))))
+    if not any_visible:
+        return frame
+    frame = Image.alpha_composite(frame, fast_blur(halo, max(8.0, r_h * 0.55)))
+    frame = Image.alpha_composite(frame, core.filter(ImageFilter.GaussianBlur(2.0)))
+    return frame
+
+
+def _draw_flashlight_flicker(
+    frame: Image.Image,
+    norm_box: Tuple[float, float, float, float],
+    t: float,
+) -> Image.Image:
+    """Subtle volumetric flashlight beam pulse & electric flicker for porch scene."""
+    w, h = frame.size
+    flicker = 0.55 + 0.45 * math.sin(t * 15.0) * math.cos(t * 6.7)
+    # Brief spooky electrical dip right around t=1.6s and t=3.1s
+    if abs(t - 1.65) < 0.08 or abs(t - 3.05) < 0.06:
+        flicker *= 0.15
+    ox, oy = _project_art_point(0.48, 0.47, norm_box, w, h)
+    tx1, ty1 = _project_art_point(1.02, 0.27, norm_box, w, h)
+    tx2, ty2 = _project_art_point(1.02, 0.62, norm_box, w, h)
+    ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    a = int(clamp(32 * flicker, 0, 52))
+    d.polygon([(ox, oy - 16), (tx1, ty1), (tx2, ty2), (ox, oy + 18)], fill=(255, 244, 205, a))
+    # Bright lens bloom
+    d.ellipse([ox - 46, oy - 46, ox + 46, oy + 46], fill=(255, 248, 215, int(clamp(68 * flicker, 0, 95))))
+    return Image.alpha_composite(frame, fast_blur(ov, 26.0))
+
+
+def _draw_door_slam_sweep(frame: Image.Image, u: float, t: float) -> Image.Image:
+    """Dramatic dark wooden door-edge slam wipe + metallic deadbolt lock glint flash (Cut 9)."""
+    w, h = frame.size
+    # Rapid door edge slamming across right-to-left during u = 0.25..0.52
+    if 0.22 <= u <= 0.55:
+        su = clamp((u - 0.22) / 0.30, 0.0, 1.0)
+        edge_x = int(lerp(w + 80, -40, su ** 1.7))
+        ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+        d.rectangle([edge_x, 0, edge_x + 260, h], fill=(10, 8, 8, 215))
+        frame = Image.alpha_composite(frame, fast_blur(ov, 14.0))
+    # Metallic deadbolt lock spark glint near brass lockplate around u = 0.72..0.88
+    if 0.70 <= u <= 0.90:
+        sp = 1.0 - abs(u - 0.79) / 0.10
+        sp = clamp(sp, 0.0, 1.0)
+        if sp > 0.05:
+            ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(ov)
+            sx, sy = int(w * 0.42), int(h * 0.53)
+            r = int(58 * sp)
+            d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=(255, 232, 165, int(195 * sp)))
+            for ang in (0.2, 1.1, 2.3, 3.4, 4.6, 5.6):
+                d.line(
+                    [(sx, sy), (sx + int(math.cos(ang) * 115 * sp), sy + int(math.sin(ang) * 115 * sp))],
+                    fill=(255, 244, 198, int(235 * sp)),
+                    width=4,
+                )
+            frame = Image.alpha_composite(frame, ov.filter(ImageFilter.GaussianBlur(2)))
+    return frame
+
+
 # ---------------------------------------------------------------------------
 # Title Card & Episode Cover Compositor (Phase C + Thumbnail)
 # ---------------------------------------------------------------------------
@@ -2646,7 +3420,9 @@ class GloomcageRenderer:
         self.vignette_heavy = make_vignette_mask(self.w, self.h, strength=0.82, power=1.7)
         self.vignette_crimson = make_vignette_mask(self.w, self.h, strength=0.68, power=1.55, color=(215, 14, 20))
         self.snow_particles = _generate_snow_particles(95, self.w, self.h, seed=101)
+        self.dust_particles = _generate_desert_dust(85, self.w, self.h, seed=207)
         self.caption_renderer = CaptionRenderer(self.w, self.h, y_ratio=0.79)
+        self.dynamic_cache: Dict[Tuple[str, str], Image.Image] = {}
 
         # Prebuilt soft warm fireplace glow layer for Scene 9 (avoids per-frame GaussianBlur(75)!)
         fl = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
@@ -2668,12 +3444,10 @@ class GloomcageRenderer:
     def _preload_assets(self) -> None:
         assets_cfg = self.manifest.get("assets", {})
         intro_cfg = self.manifest.get("intro", {})
-        title_file = assets_cfg.get("title_burst", "title_wendigo_burst.jpg")
-        cabin_file = assets_cfg.get("scene_01", "scene_01_cabin_snow.jpg")
-        campfire_file = assets_cfg.get("scene_02", "scene_02_campfire_warning.jpg")
-        whistle_file = assets_cfg.get("scene_03", "scene_03_whistle_breath.jpg")
-        cell_file = intro_cfg.get("cell_image", assets_cfg.get("cell_shadow", "pod_wendigo.jpg"))
+        scene_types = {sc["type"] for sc in self.manifest.get("scenes", [])}
+        intro_mode = str(self.manifest.get("intro_mode", "iron_cage_cctv_breach")).lower()
 
+        title_file = assets_cfg.get("title_burst", "title_wendigo_burst.jpg")
         entity_name = self.manifest.get("entity_name", self.manifest.get("monster_name", "WENDIGO"))
         rule_subtitle = self.manifest.get("rule_subtitle", self.manifest.get("subtitle", "NEVER WHISTLE AT NIGHT"))
 
@@ -2682,23 +3456,73 @@ class GloomcageRenderer:
             self.w, self.h, entity_name, rule_subtitle, self.header_layer
         )
 
-        # Overscan 9:16 scene images slightly (1.20x) so Ken Burns zoom stays razor sharp
+        # Overscan 9:16 scene images (1.20x) so Ken Burns & macro zooms stay razor sharp
         ow, oh = int(self.w * 1.20), int(self.h * 1.20)
+        dyn_w, dyn_h = int(self.w * 1.25), int(self.h * 1.25)
+
+        # Build the configured signature intro engine (fast_cage_breach for Ep02+, iron_cage_cctv_breach for Ep01)
+        if intro_mode == "fast_cage_breach" or "fast_cage_breach" in scene_types:
+            self.intro_engine = FastCageBreachIntro(
+                self.manifest,
+                self.title_art,
+                self.title_overlay,
+                self.w,
+                self.h,
+            )
+        else:
+            cell_file = intro_cfg.get("cell_image", assets_cfg.get("cell_shadow", "pod_wendigo.jpg"))
+            pod_wendigo_raw = self._load_asset(cell_file)
+            self.intro_engine = IronCageBreachIntro(
+                self.manifest,
+                pod_wendigo_raw,
+                self.title_art,
+                self.title_overlay,
+                self.w,
+                self.h,
+            )
+
+        # Preload & pre-grade all assets referenced by dynamic_cut scenes (Ep02+)
+        if "dynamic_cut" in scene_types:
+            raw_loaded: Dict[str, Image.Image] = {}
+            for sc in self.manifest.get("scenes", []):
+                if sc["type"] != "dynamic_cut":
+                    continue
+                asset_ref = sc["asset"]
+                filename = assets_cfg.get(asset_ref, asset_ref)
+                grade = str(sc.get("grade", "none")).lower()
+                cache_key = (filename, grade)
+                if cache_key in self.dynamic_cache:
+                    continue
+                if filename not in raw_loaded:
+                    raw_loaded[filename] = cover_resize(self._load_asset(filename), dyn_w, dyn_h)
+                self.dynamic_cache[cache_key] = _apply_scene_grade(raw_loaded[filename], grade)
+
+        # Legacy Ep01 Wendigo scene prebuilds (only loaded if manifest uses Ep01 scene types)
+        ep01_types = {
+            "ken_burns",
+            "campfire_pan",
+            "breath_push",
+            "woods_eyes",
+            "monster_reveal",
+            "jaw_macro",
+            "door_slam_bolt",
+            "frosted_window_knock",
+            "couch_twist",
+            "window_stinger",
+        }
+        if not (scene_types & ep01_types):
+            return
+
+        cabin_file = assets_cfg.get("scene_01", "scene_01_cabin_snow.jpg")
+        campfire_file = assets_cfg.get("scene_02", "scene_02_campfire_warning.jpg")
+        whistle_file = assets_cfg.get("scene_03", "scene_03_whistle_breath.jpg")
+        cell_file = intro_cfg.get("cell_image", assets_cfg.get("cell_shadow", "pod_wendigo.jpg"))
+
         cabin_raw = self._load_asset(cabin_file)
         campfire_raw = self._load_asset(campfire_file)
         whistle_raw = self._load_asset(whistle_file)
         pod_wendigo_raw = self._load_asset(cell_file)
         title_raw = self._load_asset(title_file)
-
-        # Build 100% original Iron-Cage CCTV Breach signature intro engine
-        self.intro_engine = IronCageBreachIntro(
-            self.manifest,
-            pod_wendigo_raw,
-            self.title_art,
-            self.title_overlay,
-            self.w,
-            self.h,
-        )
 
         self.scene_cabin = cover_resize(cabin_raw, ow, oh)
         self.scene_campfire = cover_resize(campfire_raw, ow, oh)
@@ -2820,19 +3644,158 @@ class GloomcageRenderer:
         base.convert("RGB").save(out_path, "PNG", optimize=True)
 
     def _caption_y_for_scene(self, sc: Dict[str, Any], local_t: float) -> Optional[int]:
-        """Keep captions strictly collision-free with the Phase C Title Card (WENDIGO + subtitle)."""
+        """Keep captions strictly collision-free with Title Card typography & HUD."""
         if sc["type"] == "iron_cage_cctv_breach":
             if local_t >= self.intro_engine.phase_b_end - 0.12:
                 return 1652
             return 1515
+        if sc["type"] == "fast_cage_breach":
+            if local_t >= self.intro_engine.phase_b_end - 0.10:
+                return 1658
+            return 1515
+        if "caption_y" in sc:
+            return int(sc["caption_y"])
         return None
+
+    def _render_dynamic_cut(self, sc: Dict[str, Any], seg: SegmentAudio, local_t: float, u: float) -> Image.Image:
+        """High-retention rapid-cut director compositor with dynamic camera motion, tracked glows & atmospheric FX."""
+        fx_cfg = sc.get("effects", {})
+        # Sudden 0.15s blackout flash right at start of scene (e.g. Bone-Crack Transformation!)
+        blackout_dur = float(fx_cfg.get("blackout_start_sec", 0.0))
+        if blackout_dur > 0.0 and local_t < blackout_dur:
+            return Image.new("RGBA", (self.w, self.h), (0, 0, 0, 255))
+
+        assets_cfg = self.manifest.get("assets", {})
+        filename = assets_cfg.get(sc["asset"], sc["asset"])
+        grade = str(sc.get("grade", "none")).lower()
+        base_img = self.dynamic_cache[(filename, grade)]
+
+        cam = sc.get("camera", {})
+        ease = str(cam.get("ease", "smoothstep"))
+        eu = _ease_val(u, ease)
+
+        z0 = float(cam.get("zoom_start", 1.02))
+        z1 = float(cam.get("zoom_end", 1.14))
+        if "zoom_mid" in cam:
+            zm = float(cam["zoom_mid"])
+            mp = float(cam.get("mid_at", 0.40))
+            if u < mp:
+                zoom = lerp(z0, zm, smoothstep(u / max(0.01, mp)))
+            else:
+                zoom = lerp(zm, z1, smoothstep((u - mp) / max(0.01, 1.0 - mp)))
+        else:
+            zoom = lerp(z0, z1, eu)
+
+        fx = lerp(float(cam.get("fx_start", 0.50)), float(cam.get("fx_end", 0.50)), eu)
+        fy = lerp(float(cam.get("fy_start", 0.50)), float(cam.get("fy_end", 0.50)), eu)
+
+        # Continuous subtle handheld dread tremor
+        tremor = float(cam.get("tremor", 2.0))
+        shx = math.sin(local_t * 16.5) * tremor + math.cos(local_t * 27.0) * (tremor * 0.45)
+        shy = math.cos(local_t * 19.0) * (tremor * 0.85)
+
+        # Timed impact shake events (door slam, whip reveal, bone-crack, doorknob rattle, nightmare stinger)
+        for ev in cam.get("shake_events", []):
+            ev_t = float(ev.get("at", 0.0))
+            ev_dur = float(ev.get("dur", 0.35))
+            ev_amp = float(ev.get("amp", 18.0))
+            ev_freq = float(ev.get("freq", 72.0))
+            dt = local_t - ev_t
+            if 0.0 <= dt <= ev_dur:
+                decay = 1.0 - (dt / max(0.01, ev_dur))
+                shx += math.sin(dt * ev_freq) * ev_amp * decay
+                shy += math.cos(dt * (ev_freq * 0.84)) * ev_amp * 0.8 * decay
+
+        cropped, norm_box = ken_burns_crop_with_box(
+            base_img, self.w, self.h, zoom=zoom, focus_x=fx, focus_y=fy, shake_x=shx, shake_y=shy
+        )
+        frame = cropped.convert("RGBA")
+
+        # Optional flashlight volumetric beam flicker (Cut 4)
+        if fx_cfg.get("flashlight_flicker"):
+            frame = _draw_flashlight_flicker(frame, norm_box, local_t)
+
+        # Optional camera-tracked porch bulb / warm light flicker
+        if fx_cfg.get("porch_bulb_glow"):
+            bg = fx_cfg["porch_bulb_glow"]
+            bx, by = _project_art_point(float(bg.get("x", 0.50)), float(bg.get("y", 0.38)), norm_box, self.w, self.h)
+            col = tuple(bg.get("color", [255, 175, 72]))
+            rad = float(bg.get("radius", 110.0)) / max(0.35, norm_box[2])
+            flick = 0.65 + 0.35 * math.sin(local_t * 9.5) * math.cos(local_t * 4.3)
+            a = int(clamp(float(bg.get("alpha", 52)) * flick, 0, 110))
+            if -rad <= bx <= self.w + rad and -rad <= by <= self.h + rad:
+                ov = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+                ImageDraw.Draw(ov).ellipse([bx - rad, by - rad, bx + rad, by + rad], fill=(col[0], col[1], col[2], a))
+                frame = Image.alpha_composite(frame, fast_blur(ov, max(16.0, rad * 0.45)))
+
+        # Optional camera-tracked glowing predator / uncanny eyes!
+        if fx_cfg.get("eye_glow"):
+            eg = fx_cfg["eye_glow"]
+            pts = [(float(p[0]), float(p[1])) for p in eg.get("points", [])]
+            start_u = float(eg.get("start_u", 0.0))
+            if u >= start_u and pts:
+                ramp = smoothstep((u - start_u) / max(0.05, float(eg.get("ramp_u", 0.18))))
+                col = tuple(eg.get("color", [255, 242, 130]))
+                frame = _draw_tracked_eye_glow(
+                    frame,
+                    pts,
+                    norm_box,
+                    local_t,
+                    color=col,
+                    radius=float(eg.get("radius", 26.0)),
+                    intensity=float(eg.get("intensity", 0.85)) * ramp,
+                )
+
+        # Optional desert dust motes & warm embers
+        if fx_cfg.get("desert_dust"):
+            warm = bool(fx_cfg.get("dust_warm", True))
+            spd = float(fx_cfg.get("dust_speed", 1.0))
+            _draw_desert_dust(frame, self.dust_particles, local_t, speed_scale=spd, warm=warm)
+
+        if fx_cfg.get("embers"):
+            _draw_embers(frame, local_t, self.w * 0.50, self.h * 0.86, count=18)
+
+        # Optional door slam sweep + deadbolt lock glint (Cut 9)
+        if fx_cfg.get("door_slam_sweep"):
+            frame = _draw_door_slam_sweep(frame, u, local_t)
+
+        # Optional rhythmic dark-crimson heartbeat pulse vignette
+        if fx_cfg.get("heartbeat_pulse"):
+            hb = 0.20 + 0.50 * (max(0.0, math.sin(local_t * 4.8)) ** 4)
+            frame = Image.alpha_composite(frame, scale_alpha(self.vignette_crimson, hb))
+
+        # Optional brief crimson alarm flash events (e.g. Stalker reveal sting, Final nightmare stinger!)
+        for fl_ev in fx_cfg.get("red_flashes", []):
+            ft = float(fl_ev.get("at", 0.0))
+            fdur = float(fl_ev.get("dur", 0.22))
+            fmax = float(fl_ev.get("alpha", 135))
+            dt = local_t - ft
+            if 0.0 <= dt <= fdur:
+                fa = int(clamp(fmax * (1.0 - dt / max(0.01, fdur)), 0, 200))
+                frame = Image.alpha_composite(frame, Image.new("RGBA", (self.w, self.h), (245, 18, 24, fa)))
+
+        # Vignette
+        vmode = str(fx_cfg.get("vignette", "std")).lower()
+        if vmode == "heavy":
+            frame = Image.alpha_composite(frame, self.vignette_heavy)
+        elif vmode == "crimson_dread":
+            pulse = 0.35 + 0.35 * (math.sin(local_t * 8.0) ** 2)
+            frame = Image.alpha_composite(frame, scale_alpha(self.vignette_crimson, pulse))
+            frame = Image.alpha_composite(frame, self.vignette_heavy)
+        elif vmode != "none":
+            frame = Image.alpha_composite(frame, self.vignette_std)
+
+        return frame
 
     def render_scene_frame(self, sc: Dict[str, Any], seg: SegmentAudio, local_t: float) -> Image.Image:
         u = clamp(local_t / max(0.001, seg.scene_dur), 0.0, 1.0)
         stype = sc["type"]
 
-        if stype == "iron_cage_cctv_breach":
+        if stype in ("iron_cage_cctv_breach", "fast_cage_breach"):
             return self.intro_engine.render(local_t, seg.scene_dur)
+
+        if stype == "dynamic_cut":
+            return self._render_dynamic_cut(sc, seg, local_t, u)
 
         if stype == "title_card":
             # Dynamic punch-in burst + impact camera shake in first 0.35s, then creeping slow zoom
@@ -3128,24 +4091,38 @@ class GloomcageRenderer:
         self.render_thumbnail(thumb_path)
         print(f"[GLOOMCAGE] Saved cover thumbnail: {thumb_path}", flush=True)
 
-        # Map preview frame targets (exact visual QA checkpoints)
+        # Map preview frame targets (manifest-driven exact timestamps OR Ep01 legacy checkpoints)
         preview_targets: Dict[str, Tuple[int, float]] = {}
         idx_by_type = {sc["type"]: i for i, sc in enumerate(self.manifest["scenes"])}
         if save_previews:
-            if "iron_cage_cctv_breach" in idx_by_type:
-                i = idx_by_type["iron_cage_cctv_breach"]
-                preview_targets["preview_1_iron_lock.png"] = (i, 1.40)
-                preview_targets["preview_2_gates_open.png"] = (i, 3.30)
-                preview_targets["preview_3_new_titlecard.png"] = (i, 5.60)
-            if "woods_eyes" in idx_by_type:
-                i = idx_by_type["woods_eyes"]
-                preview_targets["preview_4_woods_eyes.png"] = (i, segments[i].scene_dur * 0.80)
-            if "frosted_window_knock" in idx_by_type:
-                i = idx_by_type["frosted_window_knock"]
-                preview_targets["preview_5_window_knock.png"] = (i, segments[i].scene_dur * 0.225)
-            if "window_stinger" in idx_by_type:
-                i = idx_by_type["window_stinger"]
-                preview_targets["preview_6_final_twist.png"] = (i, segments[i].scene_dur * 0.44)
+            custom_cps = self.manifest.get("preview_checkpoints")
+            if custom_cps and isinstance(custom_cps, list):
+                for cp in custom_cps:
+                    fname = str(cp["filename"])
+                    t_abs = float(cp["time_sec"])
+                    # Resolve owning scene index & local_t cleanly
+                    chosen_si = len(segments) - 1
+                    for si, seg in enumerate(segments):
+                        if t_abs < seg.scene_start + seg.scene_dur:
+                            chosen_si = si
+                            break
+                    lt = clamp(t_abs - segments[chosen_si].scene_start, 0.0, max(0.0, segments[chosen_si].scene_dur - 0.02))
+                    preview_targets[fname] = (chosen_si, lt)
+            else:
+                if "iron_cage_cctv_breach" in idx_by_type:
+                    i = idx_by_type["iron_cage_cctv_breach"]
+                    preview_targets["preview_1_iron_lock.png"] = (i, 1.40)
+                    preview_targets["preview_2_gates_open.png"] = (i, 3.30)
+                    preview_targets["preview_3_new_titlecard.png"] = (i, 5.60)
+                if "woods_eyes" in idx_by_type:
+                    i = idx_by_type["woods_eyes"]
+                    preview_targets["preview_4_woods_eyes.png"] = (i, segments[i].scene_dur * 0.80)
+                if "frosted_window_knock" in idx_by_type:
+                    i = idx_by_type["frosted_window_knock"]
+                    preview_targets["preview_5_window_knock.png"] = (i, segments[i].scene_dur * 0.225)
+                if "window_stinger" in idx_by_type:
+                    i = idx_by_type["window_stinger"]
+                    preview_targets["preview_6_final_twist.png"] = (i, segments[i].scene_dur * 0.44)
 
         if preview_only:
             extra_checks = {}
