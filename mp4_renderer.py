@@ -519,6 +519,152 @@ def prepare_broll_cuts_concat(broll_paths, total_sec, cut_len, work_dir):
 
     return concat_txt, len(normalized), int(math.ceil(total_sec / cut_len))
 
+
+def find_emotion_video_clips(char_dir):
+    """Scan assets/characters/<id>/ for Muse/AI emotion .mp4/.mov/.webm clips (e.g. talk.mp4, talk_2.mp4, cry.mp4)."""
+    if not char_dir or not os.path.isdir(char_dir):
+        return {}
+    buckets = {}
+    for fn in sorted(os.listdir(char_dir)):
+        ext = os.path.splitext(fn)[1].lower()
+        if ext not in (".mp4", ".mov", ".webm"):
+            continue
+        stem = os.path.splitext(fn)[0].lower().strip()
+        # Strip trailing numeric variant like talk_2, cry-1 -> base emotion key
+        base = stem.split("_")[0].split("-")[0]
+        if base in ("sad", "weep", "tears"):
+            base = "cry"
+        elif base in ("mad", "rage", "furious"):
+            base = "angry"
+        elif base in ("surprised", "gasp", "scared"):
+            base = "shock"
+        elif base in ("smile", "win", "laugh", "celebrate"):
+            base = "happy"
+        buckets.setdefault(base, []).append(os.path.join(char_dir, fn))
+    return buckets
+
+
+def prepare_scene_video_concat(scenes, scene_durs, char_buckets, default_broll_paths, cut_len, work_dir):
+    """Build exact per-scene 9:16 video concat list from either Muse emotion clips or per-scene real-human B-roll!"""
+    norm_dir = os.path.join(work_dir, "_scene_cuts")
+    os.makedirs(norm_dir, exist_ok=True)
+    vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},eq=brightness=-0.04:contrast=1.07:saturation=1.08,fps={FPS},format=yuv420p"
+    pose_fallbacks = {
+        "cry": ["cry", "shock", "talk", "angry"],
+        "angry": ["angry", "shock", "talk", "cry"],
+        "shock": ["shock", "angry", "talk", "cry"],
+        "happy": ["happy", "talk", "phone", "shock"],
+        "phone": ["phone", "talk", "shock", "happy"],
+        "talk": ["talk", "happy", "phone", "shock", "angry", "cry"]
+    }
+    used_counter = {}
+    all_char_clips = [p for lst in (char_buckets or {}).values() for p in lst]
+    out_segments = []
+    unique_sources = set()
+    seg_idx = 0
+
+    for sc_i, (sc, dur) in enumerate(zip(scenes, scene_durs)):
+        pose = str(sc.get("pose") or sc.get("overridePose") or "talk").lower().strip()
+        sc_clips = [p for p in (sc.get("clipPaths") or []) if os.path.exists(p)]
+
+        if sc_clips:
+            # Real-human drama mode: cut every ~3.5-4.0s across this scene's matched real-human clips!
+            n_sub = max(1, int(round(dur / max(2.2, cut_len))))
+            sub_dur = dur / n_sub
+            for k in range(n_sub):
+                src = sc_clips[k % len(sc_clips)]
+                unique_sources.add(src)
+                out_seg = os.path.join(norm_dir, f"seg_{seg_idx:03d}.mp4")
+                seg_idx += 1
+                ss = 0.35 + (k // len(sc_clips)) * 2.2
+                cmd = [
+                    FFMPEG, "-y", "-stream_loop", "-1", "-ss", f"{ss:.2f}", "-i", src,
+                    "-t", f"{sub_dur:.3f}", "-vf", vf, "-an",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", out_seg
+                ]
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if r.returncode == 0 and os.path.exists(out_seg) and os.path.getsize(out_seg) > 4000:
+                    out_segments.append(out_seg)
+        elif all_char_clips:
+            # Muse Emotion Clip Pool mode: pick emotion-matched .mp4 (rotating variants talk.mp4, talk_2.mp4...)
+            chosen_pool = None
+            for cand in pose_fallbacks.get(pose, [pose, "talk"]):
+                if char_buckets.get(cand):
+                    chosen_pool = char_buckets[cand]
+                    break
+            if not chosen_pool:
+                chosen_pool = all_char_clips
+            c_idx = used_counter.get(pose, 0)
+            used_counter[pose] = c_idx + 1
+            src = chosen_pool[c_idx % len(chosen_pool)]
+            unique_sources.add(src)
+            out_seg = os.path.join(norm_dir, f"seg_{seg_idx:03d}.mp4")
+            seg_idx += 1
+            cmd = [
+                FFMPEG, "-y", "-stream_loop", "-1", "-i", src,
+                "-t", f"{dur:.3f}", "-vf", vf, "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", out_seg
+            ]
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0 and os.path.exists(out_seg) and os.path.getsize(out_seg) > 4000:
+                out_segments.append(out_seg)
+        elif default_broll_paths:
+            src = default_broll_paths[sc_i % len(default_broll_paths)]
+            unique_sources.add(src)
+            out_seg = os.path.join(norm_dir, f"seg_{seg_idx:03d}.mp4")
+            seg_idx += 1
+            cmd = [
+                FFMPEG, "-y", "-stream_loop", "-1", "-ss", "0.35", "-i", src,
+                "-t", f"{dur:.3f}", "-vf", vf, "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", out_seg
+            ]
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0 and os.path.exists(out_seg) and os.path.getsize(out_seg) > 4000:
+                out_segments.append(out_seg)
+
+    if not out_segments:
+        raise RuntimeError("Không cắt ghép được clip video nào bằng FFmpeg.")
+
+    concat_txt = os.path.join(norm_dir, "scene_cuts.txt")
+    with open(concat_txt, "w", encoding="utf-8") as f:
+        for seg in out_segments:
+            p_abs = seg.replace("\\", "/").replace("'", "'\\''")
+            f.write(f"file '{p_abs}'\n")
+        # Pad tiny tail so overlay never runs short by 1-2 frames
+        last_abs = out_segments[-1].replace("\\", "/").replace("'", "'\\''")
+        f.write(f"file '{last_abs}'\n")
+
+    return concat_txt, len(unique_sources), len(out_segments)
+
+
+def draw_clean_drama_overlay(scrim_base, sc, p, local_t, total_t, total_sec, channel_handle):
+    """Unobstructed full-screen 9:16 Cinema Overlay for Real-Human Story & Muse Emotion Clips (NO text boxes covering actors!)."""
+    ov = scrim_base.copy()
+    draw = ImageDraw.Draw(ov)
+
+    # Top sleek cinema progress bar + subtle act pill
+    draw.rounded_rectangle([34, 30, W - 34, 36], radius=4, fill=(255, 255, 255, 55))
+    pw = max(14, int((W - 68) * clamp(total_t / max(0.1, total_sec), 0.0, 1.0)))
+    draw.rounded_rectangle([34, 30, 34 + pw, 36], radius=4, fill=(255, 214, 68, 245))
+
+    label = str(sc.get("label") or "").strip()
+    if label:
+        lw, _ = text_size(draw, label, F_BADGE)
+        pill_w = min(420, lw + 44)
+        draw.rounded_rectangle([34, 50, 34 + pill_w, 84], radius=17, fill=(8, 10, 18, 155), outline=(255, 214, 68, 150), width=1)
+        draw.text((54, 57), label, font=F_BADGE, fill=(248, 250, 255, 240))
+
+    # Crisp Jexario-style 2-3 word Pop captions in the lower safe zone (actor face stays 100% clear!)
+    draw_pop_captions_rgba(draw, sc.get("spoken") or sc.get("body"), p)
+    draw.text((38, H - 72), f"@{channel_handle}", font=F_TINY, fill=(235, 240, 252, 185))
+
+    # Subtle 0.12s cinema flash on scene switch
+    if local_t < 0.12:
+        fa = int((1.0 - local_t / 0.12) * 52)
+        flash = Image.new("RGBA", (W, H), (245, 240, 255, fa))
+        ov = Image.alpha_composite(ov, flash)
+    return ov
+
 # Pre-build translucent top+bottom cinema scrim RGBA image once (0ms per frame!)
 def make_scrim_rgba():
     yy = np.linspace(0, 1, H, dtype=np.float32)[:, None]
@@ -549,20 +695,37 @@ def draw_pop_captions_rgba(draw, spoken, progress):
     words = str(spoken or "").split()
     if not words: return
     active = min(len(words) - 1, int(clamp(progress, 0.0, 0.999) * len(words)))
-    chunk_idx = active // 3
-    chunk = [w.upper() for w in words[chunk_idx * 3: chunk_idx * 3 + 3]]
-    local_active = active - chunk_idx * 3
+    # Group into 2-3 words, auto-narrowing to 2 words (or 1 long word) so captions NEVER touch screen edges!
+    chunk_start = (active // 3) * 3
+    chunk_raw = words[chunk_start: chunk_start + 3]
+    local_active = active - chunk_start
+    chunk = [w.upper() for w in chunk_raw]
+    gap = 14
 
-    widths = [text_size(draw, w, F_CAP_BIG if i == local_active else F_CAP)[0] for i, w in enumerate(chunk)]
-    gap = 15
-    total_w = sum(widths) + gap * (len(chunk) - 1)
-    cx = (W - total_w) // 2
-    y = H - 210
+    def _measure(ch, act_idx, f_reg, f_hi):
+        ws = [text_size(draw, w, f_hi if i == act_idx else f_reg)[0] for i, w in enumerate(ch)]
+        return ws, sum(ws) + gap * max(0, len(ch) - 1)
 
-    draw.rounded_rectangle([cx - 20, y - 14, cx + total_w + 20, y + 58], radius=16, fill=(6, 9, 16, 178))
+    f_reg, f_hi = F_CAP, F_CAP_BIG
+    widths, total_w = _measure(chunk, local_active, f_reg, f_hi)
+    if total_w > W - 84 and len(chunk) == 3:
+        if local_active == 2:
+            chunk = chunk[1:]
+            local_active = 1
+        else:
+            chunk = chunk[:2]
+        widths, total_w = _measure(chunk, local_active, f_reg, f_hi)
+    if total_w > W - 84:
+        f_reg, f_hi = F_NUM, F_CAP
+        widths, total_w = _measure(chunk, local_active, f_reg, f_hi)
+
+    cx = max(36, (W - total_w) // 2)
+    y = H - 215
+
+    draw.rounded_rectangle([cx - 20, y - 14, cx + total_w + 20, y + 58], radius=16, fill=(6, 9, 16, 182))
     for i, w in enumerate(chunk):
         is_now = (i == local_active)
-        fnt = F_CAP_BIG if is_now else F_CAP
+        fnt = f_hi if is_now else f_reg
         wy = y - (4 if is_now else 0)
         for ox in (-3, 0, 3):
             for oy in (-3, 0, 3):
@@ -948,7 +1111,14 @@ def render_real_mp4(job):
     visual_style = job.get("visualStyle", "real-human")
     is_blockframe_3d = (visual_style == "blockframe_3d")
     is_wwe_3d = (visual_style == "wwe_stickman_3d")
-    is_2d_story = is_blockframe_3d or is_wwe_3d or (visual_style in animator_2d.CINEMA_2D_STYLES)
+    char_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "characters", visual_style)
+    char_video_buckets = find_emotion_video_clips(char_dir)
+    use_muse_video_clips = len(char_video_buckets) > 0
+    is_custom_char_dir = os.path.isdir(char_dir)
+    is_real_drama = (visual_style == "real-drama")
+    is_2d_story = (not use_muse_video_clips) and (
+        is_blockframe_3d or is_wwe_3d or (visual_style in animator_2d.CINEMA_2D_STYLES) or is_custom_char_dir
+    )
 
     # If user generated per-sentence storyboard beats, drive the entire video sentence-by-sentence!
     raw_sb = job.get("sentenceStoryboard") or []
@@ -997,7 +1167,8 @@ def render_real_mp4(job):
         scenes = scenes[:3]
 
     broll_paths = [p for p in (job.get("brollPaths") or []) if os.path.exists(p)]
-    if not is_2d_story and not use_sentence_sb and not broll_paths:
+    has_scene_clips = any(bool(sc.get("clipPaths")) for sc in scenes)
+    if not is_2d_story and not use_muse_video_clips and not use_sentence_sb and not broll_paths and not has_scene_clips:
         raise RuntimeError("Thiếu video/ảnh nền (Real-Human B-Roll)!")
 
     # 1. Voices & Audio mix (PARALLEL TTS!)
@@ -1056,9 +1227,10 @@ def render_real_mp4(job):
     fonts_pack = (F_HOOK, F_TITLE, F_STEP, F_NUM, F_SMALL, F_BADGE, F_TINY)
 
     # 2. Setup FFmpeg pipeline:
-    # - Sentence Storyboard OR 2D Character Modes: Direct 24fps Cinema RGB24 Animation -> H.264 + AAC
-    # - Standard Real-Human / Review Modes: FFmpeg C overlay onto 2.6s-3.8s real-human B-roll cuts
-    direct_rgb_pipe = is_2d_story or (use_sentence_sb and len(sb_images) > 0)
+    # - Sentence Storyboard OR 2D/3D Character Modes: Direct 24fps Cinema RGB24 Animation -> H.264 + AAC
+    # - Muse Emotion Video Pool OR Real-Human Drama / Review Modes: FFmpeg C overlay onto real .mp4 cuts
+    use_scene_video_pipe = use_muse_video_clips or has_scene_clips or is_real_drama
+    direct_rgb_pipe = (not use_scene_video_pipe) and (is_2d_story or (use_sentence_sb and len(sb_images) > 0))
     if direct_rgb_pipe:
         n_clips_used = max(len(scenes), len(broll_paths), 6)
         total_cuts = len(scenes) if use_sentence_sb else int(math.ceil(total_sec / 1.85))
@@ -1066,6 +1238,22 @@ def render_real_mp4(job):
             FFMPEG, "-y",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
             "-i", audio_wav,
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "21", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            out_mp4
+        ]
+    elif use_scene_video_pipe:
+        cut_len = 3.8
+        concat_txt, n_clips_used, total_cuts = prepare_scene_video_concat(
+            scenes, scene_durs, char_video_buckets if use_muse_video_clips else {}, broll_paths, cut_len, work_dir
+        )
+        cmd = [
+            FFMPEG, "-y",
+            "-f", "concat", "-safe", "0", "-i", concat_txt,
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-s", f"{W}x{H}", "-pix_fmt", "rgba", "-r", str(FPS), "-i", "-",
+            "-i", audio_wav,
+            "-filter_complex", "[0:v][1:v]overlay=0:0:shortest=1[v]",
+            "-map", "[v]", "-map", "2:a",
             "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "21", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-shortest",
             out_mp4
@@ -1155,6 +1343,9 @@ def render_real_mp4(job):
             if (s_end - t) <= (1.5 / FPS):
                 prev_scene_end_rgb = cur_rgb.copy()
             proc.stdin.write(out_rgb.tobytes())
+        elif use_scene_video_pipe:
+            ov = draw_clean_drama_overlay(scrim_base, sc, p, local_t, t, total_sec, channel_handle)
+            proc.stdin.write(ov.tobytes())
         else:
             ov = draw_overlay_frame(scrim_base, sc, p, local_t, t, total_sec, meta, thumb_img, channel_handle, visual_style, talk_amp)
             proc.stdin.write(ov.tobytes())

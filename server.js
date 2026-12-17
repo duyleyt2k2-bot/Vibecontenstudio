@@ -1437,14 +1437,19 @@ async function handleRenderRealMp4(req, res) {
   const outDir = path.join(ROOT, "exports", `real-human-${nicheId}-${stamp}`);
   fs.mkdirSync(outDir, { recursive: true });
 
-  // Collect real-human B-roll files from local library (auto-fetch if this niche isn't cached yet!)
+  const visualStyle = String(body.visualStyle || "real-human");
+  const builtInCharStyles = new Set(["blockframe_3d", "wwe_stickman_3d", "stickman", "boxman", "clay", "animal", "anime_host", "noir_detective", "cyber_samurai", "nhan_vat_a"]);
+  const customCharDir = path.join(ROOT, "assets", "characters", visualStyle.replace(/[^a-zA-Z0-9_-]/g, ""));
+  const isCharOrMuseStyle = builtInCharStyles.has(visualStyle) || fs.existsSync(customCharDir);
+
+  // Collect real-human B-roll files from local library (auto-fetch only when needed!)
   let clips = listLocalBrollClips(nicheId);
-  if (clips.length < 4) {
+  if (!isCharOrMuseStyle && clips.length < 4) {
     const fetched = await ensureBrollOnDisk(nicheId, body.brollKeywords || [], false, body.fallbackQuery || "");
     clips = fetched.clips || [];
   }
   const brollPaths = clips.map((c) => c.absPath);
-  if (!brollPaths.length) {
+  if (!isCharOrMuseStyle && !brollPaths.length) {
     return sendJson(res, 400, { error: "Chưa có clip người thật nào trong kho! Hãy kiểm tra kết nối mạng và bấm '🌐 Tự Tải 6 Clip Video Người Thật'." });
   }
 
@@ -1794,6 +1799,22 @@ http.createServer(async (req, res) => {
     }
     if (p === "/api/ai/generate-script" && req.method === "POST") {
       return await handleAiGenerateScript(req, res);
+    }
+    if (p === "/api/characters" && req.method === "GET") {
+      const charRoot = path.join(ROOT, "assets", "characters");
+      const builtInDirs = new Set(["stickman", "boxman", "clay", "animal", "anime_host", "noir_detective", "cyber_samurai"]);
+      const list = [];
+      if (fs.existsSync(charRoot)) {
+        for (const ent of fs.readdirSync(charRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory() || builtInDirs.has(ent.name)) continue;
+          const files = fs.readdirSync(path.join(charRoot, ent.name));
+          const videoCount = files.filter((f) => /\.(mp4|mov|webm)$/i.test(f)).length;
+          const imageCount = files.filter((f) => /\.(png|jpg|jpeg|webp)$/i.test(f)).length;
+          const pretty = ent.name.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+          list.push({ id: ent.name, name: pretty, videoCount, imageCount });
+        }
+      }
+      return sendJson(res, 200, { ok: true, characters: list });
     }
 
     // Server-side PRO license enforcement (active in commercial release builds only; open in dev/GitHub clone)

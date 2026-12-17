@@ -562,9 +562,35 @@
     catch { toast("Đã chuẩn bị Caption!"); }
   });
 
+  async function refreshCustomCharacters() {
+    if (!isLocalServer()) return;
+    try {
+      const data = await apiJson("/api/characters");
+      const list = Array.isArray(data.characters) ? data.characters : [];
+      const sSel = $("#visual-style-select");
+      if (!sSel || !list.length) return;
+      for (const ch of list) {
+        const badge = ch.videoCount > 0
+          ? `${ch.videoCount} clip Muse .mp4`
+          : (ch.imageCount > 0 ? `${ch.imageCount} ảnh tự tải` : "thả clip .mp4 / ảnh vào thư mục");
+        const existing = sSel.querySelector(`option[value="${CSS.escape(ch.id)}"]`);
+        if (existing) {
+          existing.textContent = `🎬 ${ch.name} (${badge})`;
+        } else {
+          const opt = document.createElement("option");
+          opt.value = ch.id;
+          opt.textContent = `🎬 ${ch.name} (${badge})`;
+          sSel.insertBefore(opt, sSel.children[1] || null);
+        }
+      }
+      if (state.visualStyle) sSel.value = state.visualStyle;
+    } catch {}
+  }
+
   // Boot
   initSelectors();
   refreshAiStatus();
+  refreshCustomCharacters();
   syncBrollIfNeeded();
   goToStep(1);
 })();

@@ -1,20 +1,23 @@
-=====================================================================
-  THU MUC NHAN VAT A (ANH BAN TU TAO TU MUSE / MIDJOURNEY / AI)
-=====================================================================
+=== HƯỚNG DẪN BỎ CLIP MUSE (.MP4) HOẶC ẢNH VÀO THƯ MỤC NHÂN VẬT A ===
 
-Ban chi can nem anh nhan vat cua ban vao dung thu muc nay theo ten sau
-(ho tro .png, .jpg, .jpeg, .webp - neu anh co nen trang, tool TU TACH NEN!):
+Thư mục này dành cho nhân vật riêng bạn tự tạo trên Muse AI (hoặc Midjourney / Kling / Leonardo).
 
-  1. talk.png   -> Dang noi chuyen / giai thich (BAT BUOC - dung lam mac dinh)
-  2. cry.png    -> Dang khoc / buon ba (tool tu them hieu ung cuoi dau + nuoc mat!)
-  3. angry.png  -> Dang tuc gian / gay gat (tool tu them anh sang do + than nghieng!)
-  4. shock.png  -> Dang soc / bat ngo
-  5. happy.png  -> Dang vui / an mung
-  6. phone.png  -> Dang cam dien thoai / lam viec
+1) CÁCH KHUYÊN DÙNG (MƯỢT NHƯ PHIM THẬT — 0Đ/VIDEO):
+   Tạo 6-10 clip ngắn 4-5 giây trên tài khoản Muse của bạn rồi thả file .mp4 vào đây:
+   - talk.mp4, talk_2.mp4  -> Nhân vật đang nói chuyện, cử động tay tự nhiên
+   - cry.mp4               -> Nhân vật buồn / khóc / gục ngã
+   - angry.mp4             -> Nhân vật tức giận / cảnh báo / quyết tâm
+   - shock.mp4             -> Nhân vật sốc / bất ngờ / bị phản bội
+   - happy.mp4             -> Nhân vật cười / thành công / báo thù hả hê
+   - phone.mp4             -> Nhân vật cầm điện thoại / xem tin nhắn
 
-Meo nho:
-- Chua can du 6 anh ngay! Chi can co it nhat 1 anh "talk.png" (hoac "talk.jpg")
-  la tool da chay duoc ngay; thieu dang nao tool tu dong muon "talk" + dien xuat
-  cam xuc (khoc/gian/soc/vui) bang chuyen dong co the va hieu ung!
-- Chup/tao anh nhan vat toan than (tu dau den chan) tren nen trang hoac nen trong suot
-  de bo khop xuong 4-6 khop cu dong dep nhat!
+   Khi kịch bản Gemini gắn lệnh cảm xúc nào (cry, angry, shock, happy, talk...),
+   tool sẽ TỰ ĐỘNG cắt ghép đúng clip .mp4 chuyển động thật tương ứng + giọng Mỹ + phụ đề Pop!
+
+2) CÁCH DỰ PHÒNG (ẢNH TĨNH .PNG / .JPG / .WEBP):
+   Nếu chưa kịp tạo .mp4, bạn vẫn có thể thả ảnh tĩnh talk.png, cry.png, angry.png...
+   Tool sẽ tự tách nền trắng và diễn cảm xúc 2D tự động.
+
+3) THÊM NHÂN VẬT B, C... KHÔNG CẦN SỬA CODE:
+   Chỉ cần tạo thêm thư mục mới (ví dụ: assets/characters/nhan_vat_b/) rồi thả clip .mp4 vào,
+   mở lại app là web TỰ ĐỘNG HIỆN "Nhan Vat B" trong danh sách chọn!
